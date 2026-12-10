@@ -1,0 +1,261 @@
+//! Shared presentation helpers for the guided cleanup flow.
+//!
+//! These helpers deliberately avoid engine vocabulary. Advanced screens keep
+//! their existing binary formatter and technical labels.
+
+use std::path::Path;
+
+/// Format bytes with decimal units, matching common file managers.
+#[must_use]
+#[allow(clippy::cast_precision_loss)] // display precision only
+pub fn format_size(bytes: u64) -> String {
+    if bytes < 1_000 {
+        return format!("{bytes} B");
+    }
+    let (value, unit) = if bytes < 1_000_000 {
+        (bytes as f64 / 1_000.0, "kB")
+    } else if bytes < 1_000_000_000 {
+        (bytes as f64 / 1_000_000.0, "MB")
+    } else if bytes < 1_000_000_000_000 {
+        (bytes as f64 / 1_000_000_000.0, "GB")
+    } else {
+        (bytes as f64 / 1_000_000_000_000.0, "TB")
+    };
+    if value >= 100.0 {
+        format!("{value:.0} {unit}")
+    } else {
+        format!("{value:.1} {unit}")
+    }
+}
+
+/// Natural phrase for review-required items.
+#[must_use]
+pub fn decision_phrase(count: usize) -> String {
+    if count == 1 {
+        "1 needs your decision".to_owned()
+    } else {
+        format!("{} need your decision", format_count(count))
+    }
+}
+
+/// Compact phrase for narrow layouts.
+#[must_use]
+pub fn decision_compact(count: usize) -> String {
+    if count == 1 {
+        "1 needs decision".to_owned()
+    } else {
+        format!("{} need decision", format_count(count))
+    }
+}
+
+/// Format an integer count with thousands separators.
+#[must_use]
+pub fn format_count(value: usize) -> String {
+    let text = value.to_string();
+    let mut out = String::with_capacity(text.len() + text.len() / 3);
+    for (index, character) in text.chars().enumerate() {
+        if index > 0 && (text.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(character);
+    }
+    out
+}
+
+/// Friendly name for a location that dominates used space.
+#[must_use]
+pub fn friendly_location(path: &Path) -> &'static str {
+    let text = path.to_string_lossy().to_ascii_lowercase();
+    if text.contains(".docker") || text.contains("docker.raw") || text.contains("docker.vm") {
+        "Docker / VM images"
+    } else if text.contains(".local/share/vm")
+        || text.contains("virtualbox")
+        || text.contains("vmware")
+        || text.contains("qemu")
+        || text.contains(".vdi")
+        || text.contains(".vmdk")
+    {
+        "Virtual machine images"
+    } else if text.contains(".npm") {
+        "npm"
+    } else if text.contains("pip") || text.contains("python") {
+        "Python / pip"
+    } else if text.contains("node_modules")
+        || text.contains("/dist")
+        || text.contains("/build")
+        || text.contains(".next")
+    {
+        "Node.js builds"
+    } else if text.contains(".opencode") {
+        "OpenCode"
+    } else if text.contains(".claude") {
+        "Claude Code"
+    } else if text.contains("/tmp") || text.contains("/.cache") || text.contains("temporary") {
+        "Temporary files"
+    } else {
+        "Other files"
+    }
+}
+
+/// Whether block/shade glyphs should be replaced with ASCII.
+#[must_use]
+pub fn ascii_glyphs() -> bool {
+    std::env::var_os("CLEANFORGE_ASCII").is_some()
+        || std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+        || std::env::var("TERM").is_ok_and(|term| term == "dumb")
+}
+
+/// Plain-language check failure.
+pub const CHECK_FAILED: &str =
+    "The check could not finish. Try again, or open details for technical information.";
+
+/// Plain-language cleanup preparation failure.
+pub const CLEANUP_FAILED: &str =
+    "The cleanup could not be prepared. Try again, or open details for technical information.";
+
+/// Plain-language cleanup result failure.
+pub const CLEANUP_INCOMPLETE: &str =
+    "The cleanup could not finish safely. Open details for technical information.";
+
+/// Plain-language restore failure.
+#[must_use]
+pub fn plain_restore_error(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("conflict") || lower.contains("occupied") || lower.contains("exists") {
+        "That item could not be put back because something already exists in its original place. Move it, then try again."
+    } else {
+        "That item could not be put back. Try again, or open details for technical information."
+    }
+}
+
+/// Block glyph set for bars.
+#[derive(Debug, Clone, Copy)]
+pub struct BarGlyphs {
+    /// Filled block for safe data.
+    pub safe: char,
+    /// Filled block for decision data.
+    pub decision: char,
+    /// Filled block for kept-safe data.
+    pub kept: char,
+    /// Dim block for untouched data.
+    pub untouched: char,
+    /// Empty free-space block.
+    pub free: char,
+    /// Empty cell for non-disk bars.
+    pub empty: char,
+}
+
+impl BarGlyphs {
+    /// Unicode blocks.
+    #[must_use]
+    pub const fn unicode() -> Self {
+        Self {
+            safe: '█',
+            decision: '▓',
+            kept: '▌',
+            untouched: '▒',
+            free: '░',
+            empty: ' ',
+        }
+    }
+
+    /// Plain ASCII fallback.
+    #[must_use]
+    pub const fn ascii() -> Self {
+        Self {
+            safe: '#',
+            decision: '=',
+            kept: '+',
+            untouched: '.',
+            free: ' ',
+            empty: ' ',
+        }
+    }
+
+    /// Unicode blocks, or ASCII when requested.
+    #[must_use]
+    pub fn current() -> Self {
+        if ascii_glyphs() {
+            Self::ascii()
+        } else {
+            Self::unicode()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BarGlyphs, format_count, format_size, friendly_location};
+    use std::path::Path;
+
+    #[test]
+    fn sizes_use_decimal_units() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(999), "999 B");
+        assert_eq!(format_size(1_500), "1.5 kB");
+        assert_eq!(format_size(37_800_000), "37.8 MB");
+        assert_eq!(format_size(137_000_000_000), "137 GB");
+        assert!(!format_size(1_048_576).contains("KiB"));
+    }
+
+    #[test]
+    fn counts_have_thousands_separators() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(57), "57");
+        assert_eq!(format_count(1_245), "1,245");
+    }
+
+    #[test]
+    fn friendly_locations_cover_vm_and_apps() {
+        assert_eq!(
+            friendly_location(Path::new("/home/u/.docker/desktop/vms/0/data/Docker.raw")),
+            "Docker / VM images"
+        );
+        assert_eq!(
+            friendly_location(Path::new("/home/u/.local/share/vm/session/disk.img")),
+            "Virtual machine images"
+        );
+        assert_eq!(
+            friendly_location(Path::new("/home/u/project/node_modules")),
+            "Node.js builds"
+        );
+        assert_eq!(friendly_location(Path::new("/home/u/.npm/_cacache")), "npm");
+        assert_eq!(
+            friendly_location(Path::new("/var/tmp/leftover")),
+            "Temporary files"
+        );
+        assert_eq!(
+            friendly_location(Path::new("/home/u/unknown")),
+            "Other files"
+        );
+    }
+
+    #[test]
+    fn ascii_glyph_set_is_distinct() {
+        let glyphs = BarGlyphs::ascii();
+        assert_eq!(glyphs.safe, '#');
+        assert_ne!(glyphs.safe, glyphs.decision);
+        assert_ne!(glyphs.kept, glyphs.safe);
+        assert_ne!(glyphs.kept, glyphs.decision);
+        assert_ne!(glyphs.untouched, glyphs.free);
+        for glyph in [
+            glyphs.safe,
+            glyphs.decision,
+            glyphs.kept,
+            glyphs.untouched,
+            glyphs.free,
+            glyphs.empty,
+        ] {
+            assert!(glyph.is_ascii(), "{glyph:?} must be ASCII");
+        }
+    }
+
+    #[test]
+    fn unicode_glyph_set_is_distinct() {
+        let glyphs = BarGlyphs::unicode();
+        assert_ne!(glyphs.safe, glyphs.decision);
+        assert_ne!(glyphs.safe, glyphs.kept);
+        assert_ne!(glyphs.kept, glyphs.untouched);
+        assert_ne!(glyphs.untouched, glyphs.free);
+    }
+}

@@ -1,0 +1,209 @@
+name: ci
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Warnings are failures in CI; local output may keep them visible.
+  RUSTFLAGS: -D warnings
+
+jobs:
+  formatting:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  linux:
+    name: linux / test + clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets --all-features
+      - run: cargo test --locked --all-targets
+
+  windows:
+    name: windows / test + clippy + runtime
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets --all-features
+      - run: cargo test --locked --all-targets
+      - name: Runtime smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --locked
+
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP "localappdata"
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP "profile"
+          $scanRoot = Join-Path $env:USERPROFILE "scanme"
+          New-Item -ItemType Directory -Force -Path (Join-Path $scanRoot "sub") | Out-Null
+          Set-Content -Path (Join-Path $scanRoot "sub\f.bin") -Value "hello"
+
+          $exe = "target\debug\cleanforge.exe"
+          & $exe --version
+          & $exe doctor --json | Out-File -Encoding utf8 doctor.json
+          & $exe scan --path $scanRoot --json | Out-File -Encoding utf8 scan.json
+
+          $doctor = Get-Content doctor.json -Raw | ConvertFrom-Json
+          if ($doctor.ok -ne $true) { throw "doctor reported a failure" }
+          if ($doctor.data.platform.kind -ne "windows") { throw "wrong platform kind" }
+
+          $scan = Get-Content scan.json -Raw | ConvertFrom-Json
+          if ($scan.ok -ne $true) { throw "scan reported a failure" }
+          if ($scan.data.totals.files -ne 1) { throw "expected 1 file, got $($scan.data.totals.files)" }
+          if ($scan.data.totals.directories -ne 2) { throw "expected 2 directories, got $($scan.data.totals.directories)" }
+          if ($scan.data.diagnostics.queue_capacity -lt 1) { throw "missing queue diagnostics" }
+          Write-Host "windows runtime smoke passed: $($scan.data.totals.files) file(s), $($scan.data.totals.directories) directory(ies)"
+
+  release-build:
+    name: release build + binary budget
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Enforce 10 MiB release binary budget
+        run: |
+          size=$(stat -c%s target/release/cleanforge)
+          echo "release binary: ${size} bytes"
+          test "$size" -le 10485760
+
+  scan-benchmark:
+    name: scan resource budget
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Build a synthetic tree and measure the scanner
+        run: |
+          set -eu
+          fixture="${RUNNER_TEMP}/cleanforge-fixture"
+          python3 - "${fixture}" <<'PY'
+          import os, sys
+          root = sys.argv[1]
+          for d in range(200):
+              path = os.path.join(root, f"d{d // 10:02d}", f"s{d:03d}")
+              os.makedirs(path, exist_ok=True)
+              for f in range(50):
+                  with open(os.path.join(path, f"f{f}.bin"), "wb") as handle:
+                      handle.write(b"x" * ((d + f) % 1024 + 1))
+          project = os.path.join(root, "project")
+          os.makedirs(os.path.join(project, "node_modules", "pkg"), exist_ok=True)
+          os.makedirs(os.path.join(project, "__pycache__"), exist_ok=True)
+          for relative in ("package.json", "node_modules/pkg/f.js", "__pycache__/m.pyc"):
+              with open(os.path.join(project, relative), "wb") as handle:
+                  handle.write(b"x")
+          print(root)
+          PY
+          /usr/bin/time -v -o "${RUNNER_TEMP}/scan.time" \
+            ./target/release/cleanforge scan --path "${fixture}" --max-depth 64 --json \
+            > "${RUNNER_TEMP}/scan.json"
+          python3 - "${RUNNER_TEMP}/scan.json" "${RUNNER_TEMP}/scan.time" <<'PY'
+          import json, re, sys
+          doc = json.load(open(sys.argv[1]))
+          assert doc["schema_version"] == 1 and doc["ok"] is True, doc
+          totals = doc["data"]["totals"]
+          assert totals["files"] == 10_003, totals
+          assert totals["errors"] == 0, totals
+          timing = open(sys.argv[2]).read()
+          rss_kib = int(re.search(r"Maximum resident set size \(kbytes\): (\d+)", timing).group(1))
+          print(f"files={totals['files']} peak_rss={rss_kib // 1024} MiB")
+          assert rss_kib <= 150 * 1024, "peak RSS above the 150 MiB heavy-scan budget"
+          PY
+      - name: Discovery runtime check
+        run: |
+          set -eu
+          fixture="${RUNNER_TEMP}/cleanforge-fixture"
+          /usr/bin/time -v -o "${RUNNER_TEMP}/discover.time" \
+            ./target/release/cleanforge discover --path "${fixture}" --json \
+            > "${RUNNER_TEMP}/discover.json"
+          python3 - "${RUNNER_TEMP}/discover.json" "${RUNNER_TEMP}/discover.time" "${fixture}" <<'PY'
+          import json, re, sys
+          doc = json.load(open(sys.argv[1]))
+          assert doc["schema_version"] == 1 and doc["ok"] is True, doc
+          candidates = doc["data"]["candidates"]
+          categories = {candidate["category"] for candidate in candidates}
+          assert "node_modules" in categories, categories
+          assert "python_bytecode" in categories, categories
+          root = sys.argv[3]
+          assert all(candidate["path"].startswith(root) for candidate in candidates), candidates
+          assert all(candidate["id"].startswith("cf-") for candidate in candidates)
+          timing = open(sys.argv[2]).read()
+          rss_kib = int(re.search(r"Maximum resident set size \(kbytes\): (\d+)", timing).group(1))
+          print(f"candidates={len(candidates)} peak_rss={rss_kib // 1024} MiB")
+          assert rss_kib <= 150 * 1024, "peak RSS above the 150 MiB heavy-discovery budget"
+          PY
+      - name: Cleanup runtime check (plan, execute, restore)
+        run: |
+          set -eu
+          fixture="${RUNNER_TEMP}/cleanforge-fixture"
+          export XDG_DATA_HOME="${RUNNER_TEMP}/cleanforge-data"
+          rm -rf "${XDG_DATA_HOME}"
+
+          ./target/release/cleanforge plan --path "${fixture}" --json > "${RUNNER_TEMP}/plan.json"
+          plan_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["plan_id"])' "${RUNNER_TEMP}/plan.json")
+          test -n "$plan_id"
+
+          ./target/release/cleanforge execute "$plan_id" --yes --json > "${RUNNER_TEMP}/execute.json"
+          python3 - "${RUNNER_TEMP}/execute.json" "${fixture}" <<'PY'
+          import json, os, sys
+          doc = json.load(open(sys.argv[1]))
+          assert doc["ok"] is True, doc
+          data = doc["data"]
+          assert data["quarantined"] >= 1, data
+          assert data["failed"] == 0, data
+          root = sys.argv[2]
+          for operation in data["operations"]:
+              assert operation["status"] == "quarantined", operation
+              assert not os.path.exists(operation["path"]), operation["path"]
+          print(f"quarantined={data['quarantined']} bytes={data['quarantined_apparent_bytes']}")
+          PY
+
+          operation_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["operations"][0]["operation_id"])' "${RUNNER_TEMP}/execute.json")
+          original=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["operations"][0]["path"])' "${RUNNER_TEMP}/execute.json")
+
+          ./target/release/cleanforge restore "$operation_id" --json > "${RUNNER_TEMP}/restore.json"
+          python3 - "${RUNNER_TEMP}/restore.json" "$original" <<'PY'
+          import json, os, sys
+          doc = json.load(open(sys.argv[1]))
+          assert doc["ok"] is True, doc
+          assert os.path.exists(sys.argv[2]), sys.argv[2]
+          print("restore verified")
+          PY
+
+          ./target/release/cleanforge history --json > "${RUNNER_TEMP}/history.json"
+          python3 - "${RUNNER_TEMP}/history.json" <<'PY'
+          import json, sys
+          entries = json.load(open(sys.argv[1]))["data"]["entries"]
+          assert any(e["source"] == "quarantine" and e["bytes_recovered"] == 0 for e in entries), entries
+          assert any(e["source"] == "restore" and e["restores"] == 1 for e in entries), entries
+          print("history verified")
+          PY
+
+# Packaging jobs (Debian .deb, Windows MSI) are added with the release
+# engineering milestone, together with upgrade/uninstall validation. They are
+# intentionally absent here rather than stubbed.

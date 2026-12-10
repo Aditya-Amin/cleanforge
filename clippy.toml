@@ -1,0 +1,5 @@
+# Clippy configuration shared by local runs and CI.
+# Keeps product and platform names out of the `doc_markdown` backtick lint
+# without weakening the lint itself.
+
+doc-valid-idents = ["CleanForge", "SQLite", "WiX", ".."]

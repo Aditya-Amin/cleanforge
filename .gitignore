@@ -1,0 +1,10 @@
+/target
+/dist
+/packaging/debian/build
+/packaging/windows/build
+
+# Local test and packaging artifacts
+*.deb
+*.msi
+*.wixpdb
+*.tmp
