@@ -6,7 +6,7 @@ CleanForge is a local-only, application-aware storage utility for Linux and
 Windows. Discovery is read-only, destructive operations require explicit
 approval, and reported recovery is measured rather than estimated.
 
-> **Status: U2 — UX consolidation and honest quarantine-only results (Linux runtime; Windows compile-only).**
+> **Status: U2.3 — guided UI cohesion and idle-after-work guarantee (Linux runtime; Windows compile-only).**
 > This build keeps the hardened planner, executor and quarantine, adds optional
 > OpenCode SQLite maintenance, and reports allocated (on-disk) size as the
 > primary figure with apparent size as secondary detail. Hard links are
@@ -823,22 +823,30 @@ screen when stdout is an interactive terminal. It is silent when piped or in
 or non-UTF-8 terminals.
 
 After the welcome screen, the default guided flow opens on a user-focused home
-screen. On wide terminals it reuses the same ANSI Shadow wordmark (86 columns or
-wider); narrow or ASCII terminals use the compact pixel/plain fallback. It
-shows the wordmark, the selected volume's real disk usage, a prominent
-**estimated safe cleanup** total, a segmented disk bar (safe / needs decision /
-kept safe / not touched / free), and candidates grouped by application (npm,
-Python/pip, Node.js builds, OpenCode, Claude Code, temporary files, other).
-Groups also show needs-decision and kept-safe counts; those bytes are never
-included in the safe total. Sizes in guided screens use decimal kB/MB/GB, with
-thousands separators for counts.
+screen. Before a check it shows the wordmark (at 30 rows or taller), the
+selected volume's real disk usage and one primary action, `Check my disk`.
+After a check, Home and Summary render the same shared summary widget; there is
+no second layout for the same data. All guided summary elements live in one
+content column of at most 86 cells, centered on wider terminals and equal to
+the terminal width on narrow ones.
 
-The main action is `Check my disk`, then `Review safe cleanup`. Review shows the
-grouped safe scope and one action, `Clean safe files`. It then asks for explicit
-confirmation with the exact item count, estimated on-disk size, and included
-applications. `y` approves; `n`/Esc declines. Approval persists and runs the
-same plan, identity revalidation, executor and quarantine path as the CLI.
-Nothing is deleted. Declining does not persist a plan, so repeated declines
+The summary headline is `Safe to move: <size> (estimate). Moved items stay in
+the holding area.` A full-width segmented disk bar and an aligned legend use
+four guided buckets: `Safe to move`, `Left alone` (not sure, or app data),
+`Everything else`, and `Free`. Review-required and protected items are merged
+into `Left alone` here; the technical Details/Advanced screens keep the split.
+The category table renders `CATEGORY | STATUS | ON DISK`, adding `SHARE` only
+when at least two rows have a non-zero safe size. Zero rows show no bar.
+Descriptions appear under a row only at 34 rows or taller and are always
+available with `d`. Sizes in guided screens use decimal kB/MB/GB with one
+decimal digit below 100 (values at or above 100 drop the decimal to stay
+narrow), and counts use thousands separators.
+
+The primary action is `Move safe items to the holding area`. It then asks for
+explicit confirmation with the exact item count, estimated on-disk size, and
+included applications. `y` approves; `n`/Esc declines. Approval persists and
+runs the same plan, identity revalidation, executor and quarantine path as the
+CLI. Nothing is deleted. Declining does not persist a plan, so repeated declines
 cannot exhaust the bounded plan store.
 
 The result screen uses a quarantine-only `FreedSpace::NotFreedYet` state:
@@ -848,8 +856,8 @@ The result screen uses a quarantine-only `FreedSpace::NotFreedYet` state:
 - measured free-space change only as secondary information, including
   zero/negative and a caveat that other activity affects the number;
 - the estimated cleanup size, explicitly not freed space;
-- amber MOVED and empty FREED bars; green is reserved for measured permanent
-  freed space, which this milestone never produces;
+- an amber MOVED bar and a `FREED  not freed yet` label; green is reserved for
+  measured permanent freed space, which this milestone never produces;
 - skipped items that need a look;
 - that items remain in the holding area and can be put back with `r`.
 
@@ -1190,7 +1198,7 @@ Targets are 30–80 MB typical and <150 MB heavy; both are far exceeded.
 
 | Platform | Build | Lint | Tests | Runtime |
 |---|---|---|---|---|
-| Linux x86_64 | verified locally | verified locally | 726 tests (default) / 761 (sqlite feature) pass locally | verified locally (CLI, JSON, plan/execute/restore, recovery, SQLite inspection, welcome screen, guided cleanup flow and five-screen dashboard under a PTY) |
+| Linux x86_64 | verified locally | verified locally | 730 tests (default) / 765 (sqlite feature) pass locally | verified locally (CLI, JSON, plan/execute/restore, recovery, SQLite inspection, welcome screen, guided cleanup flow and five-screen dashboard under a PTY) |
 | Windows x86_64 | cross-compiled (`cargo check`) | `clippy -D warnings` on `x86_64-pc-windows-gnu` | compile-only locally | **not yet executed**; cleanup commands are unsupported by design |
 
 The Windows job in `.github/workflows/ci.yml` runs `cargo test` and a runtime

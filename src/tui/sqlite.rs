@@ -32,6 +32,8 @@ pub struct SqliteState {
     scroll: usize,
     #[cfg(all(target_os = "linux", feature = "sqlite"))]
     receiver: Option<Receiver<Snapshot>>,
+    #[cfg(all(target_os = "linux", feature = "sqlite"))]
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SqliteState {
@@ -48,6 +50,8 @@ impl SqliteState {
             scroll: 0,
             #[cfg(all(target_os = "linux", feature = "sqlite"))]
             receiver: None,
+            #[cfg(all(target_os = "linux", feature = "sqlite"))]
+            handle: None,
         }
     }
 
@@ -150,8 +154,9 @@ impl SqliteState {
                     let snapshot = inspect_snapshot(&database, &paths);
                     let _ = sender.send(snapshot);
                 }) {
-                Ok(_handle) => {
+                Ok(handle) => {
                     self.receiver = Some(receiver);
+                    self.handle = Some(handle);
                     self.running = true;
                     self.error = None;
                 }
@@ -178,23 +183,32 @@ impl SqliteState {
             let Some(receiver) = &self.receiver else {
                 return;
             };
-            match receiver.try_recv() {
+            let snapshot_result = receiver.try_recv();
+            match snapshot_result {
                 Ok(snapshot) => {
+                    self.join_worker();
                     self.report = snapshot.report;
                     self.status = snapshot.status;
                     self.error = snapshot.error;
                     self.running = false;
-                    self.receiver = None;
                     self.scroll = 0;
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
+                    self.join_worker();
                     self.error = Some("SQLite inspection stopped unexpectedly".to_owned());
                     self.running = false;
-                    self.receiver = None;
                 }
             }
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sqlite"))]
+    fn join_worker(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.receiver = None;
     }
 }
 

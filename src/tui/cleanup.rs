@@ -80,6 +80,33 @@ pub struct CleanupSession {
     pub outcome: Receiver<Result<ExecutionOutcome, String>>,
     /// Requests cancellation at the next safety boundary.
     pub cancellation: CancellationToken,
+    /// Worker handle, joined when the run finishes.
+    pub handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Debug)]
+struct Background<T> {
+    receiver: Receiver<T>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<T> Background<T> {
+    fn new(receiver: Receiver<T>, handle: std::thread::JoinHandle<()>) -> Self {
+        Self {
+            receiver,
+            handle: Some(handle),
+        }
+    }
+
+    fn try_recv(&self) -> Result<T, TryRecvError> {
+        self.receiver.try_recv()
+    }
+
+    fn join(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Mutating cleanup operations the dashboard can request.
@@ -223,7 +250,7 @@ impl CleanupService for ControllerCleanupService {
         let (sender, outcome) = mpsc::channel();
         let cancellation = CancellationToken::new();
         let worker_cancellation = cancellation.clone();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("cleanforge-execute".to_owned())
             .spawn(move || {
                 let root = plan.root_path();
@@ -242,6 +269,7 @@ impl CleanupService for ControllerCleanupService {
         Ok(CleanupSession {
             outcome,
             cancellation,
+            handle: Some(handle),
         })
     }
 
@@ -268,7 +296,7 @@ impl CleanupService for ControllerCleanupService {
 /// Plan review and execution state.
 pub struct PlanState {
     service: Arc<dyn CleanupService>,
-    build_session: Option<Receiver<Result<PlanOutcome, String>>>,
+    build_session: Option<Background<Result<PlanOutcome, String>>>,
     plan: Option<PlanRecord>,
     excluded: usize,
     destination: String,
@@ -401,8 +429,8 @@ impl PlanState {
             .spawn(move || {
                 let _sent = sender.send(service.build(&discovery, selected.as_deref()));
             }) {
-            Ok(_handle) => {
-                self.build_session = Some(receiver);
+            Ok(handle) => {
+                self.build_session = Some(Background::new(receiver, handle));
                 self.error = None;
                 self.status = ScanStatus::Running {
                     started: std::time::Instant::now(),
@@ -443,10 +471,12 @@ impl PlanState {
     #[cfg(test)]
     pub fn build_and_wait(&mut self, discovery: &DiscoveryReport, selected: Option<&[String]>) {
         self.build(discovery, selected);
-        if let Some(receiver) = self.build_session.take() {
-            let result = receiver
+        if let Some(mut session) = self.build_session.take() {
+            let result = session
+                .receiver
                 .recv()
                 .unwrap_or_else(|_| Err("planning worker stopped unexpectedly".to_owned()));
+            session.join();
             self.apply_build(result);
         }
     }
@@ -510,16 +540,17 @@ impl PlanState {
 
     /// Collect finished planning or execution work.
     pub fn poll(&mut self) {
-        if let Some(receiver) = &self.build_session {
-            match receiver.try_recv() {
-                Ok(result) => {
-                    self.build_session = None;
+        if self.build_session.is_some() {
+            let received = self.build_session.as_ref().map(Background::try_recv);
+            match received {
+                Some(Ok(result)) => {
+                    self.finish_build();
                     self.apply_build(result);
                     return;
                 }
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => {
-                    self.build_session = None;
+                Some(Err(TryRecvError::Empty)) | None => return,
+                Some(Err(TryRecvError::Disconnected)) => {
+                    self.finish_build();
                     self.error = Some("planning worker stopped unexpectedly".to_owned());
                     self.status = ScanStatus::Failed {
                         message: "plan could not be built".to_owned(),
@@ -535,18 +566,33 @@ impl PlanState {
             .map(|session| session.outcome.try_recv());
         match received {
             Some(Ok(Ok(outcome))) => {
+                self.finish_execution();
                 self.status = ScanStatus::Finished { cancelled: false };
                 self.outcome = Some(outcome);
-                self.session = None;
             }
             Some(Ok(Err(message))) => {
+                self.finish_execution();
                 self.error = Some(message);
                 self.status = ScanStatus::Failed {
                     message: "execution failed".to_owned(),
                 };
-                self.session = None;
             }
-            Some(Err(TryRecvError::Empty | TryRecvError::Disconnected)) | None => {}
+            Some(Err(TryRecvError::Disconnected)) => self.finish_execution(),
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+    }
+
+    fn finish_build(&mut self) {
+        if let Some(mut session) = self.build_session.take() {
+            session.join();
+        }
+    }
+
+    fn finish_execution(&mut self) {
+        if let Some(session) = self.session.take()
+            && let Some(handle) = session.handle
+        {
+            let _ = handle.join();
         }
     }
 
@@ -573,8 +619,8 @@ pub struct QuarantineState {
     error: Option<String>,
     last_restore: Option<RestoreOutcome>,
     recovery: Option<RecoveryReport>,
-    recover_session: Option<Receiver<Result<RecoveryReport, String>>>,
-    restore_session: Option<Receiver<Result<RestoreOutcome, String>>>,
+    recover_session: Option<Background<Result<RecoveryReport, String>>>,
+    restore_session: Option<Background<Result<RestoreOutcome, String>>>,
 }
 
 impl std::fmt::Debug for QuarantineState {
@@ -719,8 +765,8 @@ impl QuarantineState {
             .spawn(move || {
                 let _sent = sender.send(service.restore(&operation.operation_id));
             }) {
-            Ok(_handle) => {
-                self.restore_session = Some(receiver);
+            Ok(handle) => {
+                self.restore_session = Some(Background::new(receiver, handle));
                 self.error = None;
             }
             Err(error) => {
@@ -753,8 +799,8 @@ impl QuarantineState {
             .spawn(move || {
                 let _sent = sender.send(service.recover());
             }) {
-            Ok(_handle) => {
-                self.recover_session = Some(receiver);
+            Ok(handle) => {
+                self.recover_session = Some(Background::new(receiver, handle));
                 self.error = None;
             }
             Err(error) => {
@@ -765,44 +811,61 @@ impl QuarantineState {
 
     /// Collect a finished restore or recovery pass without blocking.
     pub fn poll(&mut self) {
-        if let Some(receiver) = &self.restore_session {
-            match receiver.try_recv() {
-                Ok(Ok(outcome)) => {
+        if self.restore_session.is_some() {
+            let received = self.restore_session.as_ref().map(Background::try_recv);
+            match received {
+                Some(Ok(Ok(outcome))) => {
+                    self.finish_restore();
                     self.last_restore = Some(outcome);
                     self.error = None;
-                    self.restore_session = None;
                     self.refresh();
+                    return;
                 }
-                Ok(Err(message)) => {
+                Some(Ok(Err(message))) => {
+                    self.finish_restore();
                     self.error = Some(message);
-                    self.restore_session = None;
+                    return;
                 }
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => {
+                Some(Err(TryRecvError::Empty)) | None => return,
+                Some(Err(TryRecvError::Disconnected)) => {
+                    self.finish_restore();
                     self.error = Some("restore worker stopped unexpectedly".to_owned());
-                    self.restore_session = None;
+                    return;
                 }
             }
         }
-        let Some(receiver) = &self.recover_session else {
+        if self.recover_session.is_none() {
             return;
-        };
-        match receiver.try_recv() {
-            Ok(Ok(report)) => {
+        }
+        let received = self.recover_session.as_ref().map(Background::try_recv);
+        match received {
+            Some(Ok(Ok(report))) => {
+                self.finish_recover();
                 self.recovery = Some(report);
                 self.error = None;
-                self.recover_session = None;
                 self.refresh();
             }
-            Ok(Err(message)) => {
+            Some(Ok(Err(message))) => {
+                self.finish_recover();
                 self.error = Some(message);
-                self.recover_session = None;
             }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
+            Some(Err(TryRecvError::Empty)) | None => {}
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.finish_recover();
                 self.error = Some("recovery worker stopped unexpectedly".to_owned());
-                self.recover_session = None;
             }
+        }
+    }
+
+    fn finish_restore(&mut self) {
+        if let Some(mut session) = self.restore_session.take() {
+            session.join();
+        }
+    }
+
+    fn finish_recover(&mut self) {
+        if let Some(mut session) = self.recover_session.take() {
+            session.join();
         }
     }
 
@@ -810,8 +873,10 @@ impl QuarantineState {
     #[cfg(test)]
     pub fn restore_and_wait(&mut self) {
         self.approve_restore();
-        if let Some(receiver) = self.restore_session.take() {
-            match receiver.recv() {
+        if let Some(mut session) = self.restore_session.take() {
+            let received = session.receiver.recv();
+            session.join();
+            match received {
                 Ok(Ok(outcome)) => {
                     self.last_restore = Some(outcome);
                     self.error = None;
@@ -827,8 +892,10 @@ impl QuarantineState {
     #[cfg(test)]
     pub fn recover_and_wait(&mut self) {
         self.recover();
-        if let Some(receiver) = self.recover_session.take() {
-            match receiver.recv() {
+        if let Some(mut session) = self.recover_session.take() {
+            let received = session.receiver.recv();
+            session.join();
+            match received {
                 Ok(Ok(report)) => {
                     self.recovery = Some(report);
                     self.error = None;
@@ -911,6 +978,7 @@ mod tests {
             Ok(CleanupSession {
                 outcome,
                 cancellation: CancellationToken::new(),
+                handle: None,
             })
         }
 

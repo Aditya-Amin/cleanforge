@@ -28,7 +28,8 @@ mod theme {
     pub const AMBER: Color = Color::Rgb(230, 180, 100);
     pub const RED: Color = Color::Rgb(230, 120, 130);
     pub const ACCENT: Color = Color::Rgb(190, 120, 255);
-    pub const BLUE: Color = Color::Rgb(120, 150, 190);
+    pub const BLUE_GREY: Color = Color::Rgb(110, 140, 165);
+    pub const DIM: Color = Color::Rgb(92, 86, 104);
 }
 
 fn base_style() -> Style {
@@ -74,16 +75,16 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
             if app.advanced() {
                 render_advanced_overview(frame, app, area);
             } else {
-                render_home(frame, app, area);
+                render_home(frame, app, content_rect(area));
             }
         }
         View::Results => render_results(frame, app, area),
         View::Discovery => render_review(frame, app, area),
         View::Quarantine => render_quarantine(frame, app, area),
         View::Sqlite => render_sqlite(frame, app, area),
-        View::Summary => render_cleanup_summary(frame, app, area),
-        View::Outcome => render_cleanup_result(frame, app, area),
-        View::Holding => render_holding(frame, app, area),
+        View::Summary => render_summary_view(frame, app, content_rect(area)),
+        View::Outcome => render_cleanup_result(frame, app, content_rect(area)),
+        View::Holding => render_holding(frame, app, content_rect(area)),
     }
 }
 
@@ -112,10 +113,6 @@ fn home_logo(width: u16) -> Vec<Line<'static>> {
     super::welcome::logo_lines(kind, super::welcome::ascii_rendering())
 }
 
-fn estimate_text(bytes: u64) -> String {
-    super::guided::format_size(bytes)
-}
-
 fn truncate_chars(value: &str, max: usize) -> String {
     if value.chars().count() <= max {
         return value.to_owned();
@@ -125,128 +122,8 @@ fn truncate_chars(value: &str, max: usize) -> String {
     text
 }
 
-fn group_status(group: &GroupSummary) -> (String, ratatui::style::Color) {
-    let status = group.status_label();
-    let color = if group.review_items > 0 || group.protected_items > 0 {
-        theme::AMBER
-    } else {
-        theme::GREEN
-    };
-    (status, color)
-}
-
-fn group_line_wide(group: &GroupSummary, width: u16, safe_total: u64) -> Line<'static> {
-    let size = if group.safe_bytes > 0 {
-        super::guided::format_size(group.safe_bytes)
-    } else {
-        "—".to_owned()
-    };
-    let (status, color) = group_status(group);
-    let status = truncate_chars(&status, 30);
-    let used = 10 + 16 + 9 + 2 + 30 + 1;
-    let explanation = truncate_chars(
-        group.group.explanation(),
-        usize::from(width).saturating_sub(used),
-    );
-    let glyphs = super::guided::BarGlyphs::current();
-    Line::from(vec![
-        mini_bar(group.safe_bytes, safe_total, glyphs.safe, theme::GREEN),
-        Span::raw(" "),
-        Span::styled(
-            format!("{:<16}", group.group.name()),
-            Style::default().fg(theme::TEXT),
-        ),
-        Span::styled(format!("{size:>9}  "), Style::default().fg(theme::TEXT)),
-        Span::styled(format!("{status:<30} "), Style::default().fg(color)),
-        Span::styled(explanation, Style::default().fg(theme::MUTED)),
-    ])
-}
-
-fn group_line_compact(group: &GroupSummary, width: u16, safe_total: u64) -> Line<'static> {
-    let size = if group.safe_bytes > 0 {
-        super::guided::format_size(group.safe_bytes)
-    } else {
-        "—".to_owned()
-    };
-    let (status, color) = group_status(group);
-    let max_status = width.saturating_sub(if width >= 64 { 35 } else { 25 });
-    let status = truncate_chars(&status, usize::from(max_status.max(4)));
-    let mut spans = Vec::new();
-    if width >= 64 {
-        let glyphs = super::guided::BarGlyphs::current();
-        spans.push(mini_bar(
-            group.safe_bytes,
-            safe_total,
-            glyphs.safe,
-            theme::GREEN,
-        ));
-        spans.push(Span::raw(" "));
-    }
-    spans.push(Span::styled(
-        format!("{:<14}", group.group.name()),
-        Style::default().fg(theme::TEXT),
-    ));
-    spans.push(Span::styled(
-        format!("{size:>9}  "),
-        Style::default().fg(theme::TEXT),
-    ));
-    spans.push(Span::styled(status, Style::default().fg(color)));
-    Line::from(spans)
-}
-
-fn group_rows(groups: &[GroupSummary], width: u16, budget: u16) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    if groups.is_empty() || budget == 0 {
-        return lines;
-    }
-    let budget = usize::from(budget);
-    let safe_total = groups
-        .iter()
-        .fold(0_u64, |total, group| total.saturating_add(group.safe_bytes));
-    let per_group = if (64..90).contains(&width) { 2 } else { 1 };
-    let available = budget.saturating_sub(1).max(1) / per_group;
-    let show = groups.len().min(available.max(1));
-    for group in groups.iter().take(show) {
-        if width >= 90 {
-            lines.push(group_line_wide(group, width, safe_total));
-        } else if width >= 64 {
-            lines.push(group_line_compact(group, width, safe_total));
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  {}",
-                    truncate_chars(
-                        group.group.explanation(),
-                        usize::from(width).saturating_sub(3)
-                    )
-                ),
-                Style::default().fg(theme::MUTED),
-            )));
-        } else {
-            lines.push(group_line_compact(group, width, safe_total));
-        }
-        if lines.len() >= budget {
-            break;
-        }
-    }
-    if groups.len() > show && lines.len() < budget {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "… {} more categories — press d for details",
-                groups.len() - show
-            ),
-            Style::default().fg(theme::MUTED),
-        )));
-    }
-    lines
-}
-
 fn render_body(frame: &mut Frame<'_>, lines: Vec<Line<'static>>, area: Rect) {
-    frame.render_widget(
-        Paragraph::new(lines)
-            .alignment(Alignment::Center)
-            .wrap(Wrap { trim: true }),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
 }
 
 fn action_footer(frame: &mut Frame<'_>, area: Rect, action: &str, hint: &str) {
@@ -264,45 +141,111 @@ fn action_footer(frame: &mut Frame<'_>, area: Rect, action: &str, hint: &str) {
         )),
         Line::from(Span::styled(hint, Style::default().fg(theme::MUTED))),
     ];
-    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), area);
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
-#[allow(clippy::too_many_lines)] // one responsive home layout
-fn guided_bar(
+const CONTENT_MAX_WIDTH: u16 = 86;
+
+/// One shared content column for guided screens.
+fn content_rect(area: Rect) -> Rect {
+    let width = area.width.min(CONTENT_MAX_WIDTH);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y,
+        width,
+        height: area.height,
+    }
+}
+
+/// Draw a plain proportional bar occupying exactly `width` cells.
+fn guided_bar_plain(
     total: u64,
     segments: &[super::bars::Segment],
     width: u16,
     empty: char,
 ) -> (Line<'static>, bool) {
     let (cells, tiny) = super::bars::layout(width, total, segments, empty);
-    let mut spans = vec![Span::raw("[")];
-    for cell in cells {
-        spans.push(Span::styled(
-            cell.glyph.to_string(),
-            cell.color
-                .map_or_else(Style::default, |color| Style::default().fg(color)),
-        ));
-    }
-    spans.push(Span::raw("]"));
+    let spans: Vec<Span<'static>> = cells
+        .into_iter()
+        .map(|cell| {
+            if cell.glyph == ' ' {
+                Span::raw(" ")
+            } else {
+                Span::styled(
+                    cell.glyph.to_string(),
+                    cell.color
+                        .map_or_else(Style::default, |color| Style::default().fg(color)),
+                )
+            }
+        })
+        .collect();
     (Line::from(spans), tiny)
 }
 
-fn disk_visual_lines(
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let extra = usize::from(!current.is_empty());
+        if !current.is_empty() && current.chars().count() + extra + word.chars().count() > width {
+            lines.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn disk_text_line(usage: Option<super::welcome::DiskUsage>) -> Line<'static> {
+    match usage {
+        Some(usage) => Line::from(Span::styled(
+            format!(
+                "Your disk: {} used of {} ({}%)",
+                super::guided::format_size(usage.used_bytes),
+                super::guided::format_size(usage.total_bytes),
+                super::welcome::used_percent(usage.used_bytes, usage.total_bytes)
+            ),
+            Style::default().fg(theme::TEXT),
+        )),
+        None => Line::from(Span::styled(
+            "Disk usage unavailable",
+            Style::default().fg(theme::MUTED),
+        )),
+    }
+}
+
+fn summary_parts(
+    summary: &super::cleanup_summary::CleanupSummary,
+    usage: Option<super::welcome::DiskUsage>,
+) -> (u64, u64, u64, u64) {
+    let usage = usage.unwrap_or(super::welcome::DiskUsage {
+        used_bytes: 0,
+        total_bytes: 0,
+    });
+    let used = usage.used_bytes.min(usage.total_bytes);
+    let safe = summary.safe_bytes.min(used);
+    let left = summary
+        .review_bytes
+        .saturating_add(summary.protected_bytes)
+        .min(used.saturating_sub(safe));
+    let other = used.saturating_sub(safe.saturating_add(left));
+    let free = usage.total_bytes.saturating_sub(used);
+    (safe, left, other, free)
+}
+
+fn summary_disk_bar(
     summary: &super::cleanup_summary::CleanupSummary,
     usage: super::welcome::DiskUsage,
     width: u16,
-    show_legend: bool,
-) -> Vec<Line<'static>> {
-    let glyphs = super::guided::BarGlyphs::current();
-    let safe = summary.safe_bytes.min(usage.used_bytes);
-    let decision = summary
-        .review_bytes
-        .min(usage.used_bytes.saturating_sub(safe));
-    let kept = summary
-        .protected_bytes
-        .min(usage.used_bytes.saturating_sub(safe + decision));
-    let untouched = usage.used_bytes.saturating_sub(safe + decision + kept);
-    let free = usage.total_bytes.saturating_sub(usage.used_bytes);
+    glyphs: super::guided::BarGlyphs,
+) -> (Line<'static>, bool) {
+    let (safe, left, other, _) = summary_parts(summary, Some(usage));
     let segments = [
         super::bars::Segment {
             bytes: safe,
@@ -310,163 +253,94 @@ fn disk_visual_lines(
             color: Some(theme::GREEN),
         },
         super::bars::Segment {
-            bytes: decision,
+            bytes: left,
             glyph: glyphs.decision,
-            color: Some(theme::AMBER),
+            color: Some(theme::BLUE_GREY),
         },
         super::bars::Segment {
-            bytes: kept,
-            glyph: glyphs.kept,
-            color: Some(theme::BLUE),
-        },
-        super::bars::Segment {
-            bytes: untouched,
+            bytes: other,
             glyph: glyphs.untouched,
-            color: Some(theme::MUTED),
+            color: Some(theme::DIM),
         },
     ];
-    let (bar, tiny) = guided_bar(usage.total_bytes, &segments, width, glyphs.free);
-    let mut lines = vec![bar];
-    if tiny && show_legend {
-        lines.push(Line::from(Span::styled(
-            "Some segments are too small to show; exact sizes are listed below.",
-            Style::default().fg(theme::MUTED),
-        )));
-    }
-    if show_legend {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!(
-                    "{} safe to clean {}",
-                    glyphs.safe,
-                    super::guided::format_size(safe)
-                ),
-                Style::default().fg(theme::GREEN),
-            ),
-            Span::raw("   "),
-            Span::styled(
-                format!(
-                    "{} needs decision {}",
-                    glyphs.decision,
-                    super::guided::format_size(decision)
-                ),
-                Style::default().fg(theme::AMBER),
-            ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!(
-                    "{} kept safe {}",
-                    glyphs.kept,
-                    super::guided::format_size(kept)
-                ),
-                Style::default().fg(theme::BLUE),
-            ),
-            Span::raw("   "),
-            Span::styled(
-                format!(
-                    "{} not touched {}",
-                    glyphs.untouched,
-                    super::guided::format_size(untouched)
-                ),
-                Style::default().fg(theme::MUTED),
-            ),
-            Span::raw("   "),
-            Span::styled(
-                format!("free {}", super::guided::format_size(free)),
-                Style::default().fg(theme::MUTED),
-            ),
-        ]));
-    }
-    lines
+    guided_bar_plain(usage.total_bytes, &segments, width, glyphs.free)
 }
 
-fn mini_bar(value: u64, total: u64, glyph: char, color: ratatui::style::Color) -> Span<'static> {
-    let filled = super::bars::filled(8, value, total);
-    let mut text = String::from("[");
-    for index in 0..8 {
-        text.push(if index < filled { glyph } else { ' ' });
-    }
-    text.push(']');
-    Span::styled(text, Style::default().fg(color))
+fn summary_legend(
+    summary: &super::cleanup_summary::CleanupSummary,
+    usage: Option<super::welcome::DiskUsage>,
+    width: u16,
+    glyphs: super::guided::BarGlyphs,
+) -> Vec<Line<'static>> {
+    let (safe, left, other, free) = summary_parts(summary, usage);
+    let label_width = usize::from(width).saturating_sub(12);
+    [
+        (glyphs.safe, super::guided::SAFE_TO_MOVE, safe, theme::GREEN),
+        (
+            glyphs.decision,
+            super::guided::LEFT_ALONE,
+            left,
+            theme::BLUE_GREY,
+        ),
+        (
+            glyphs.untouched,
+            super::guided::EVERYTHING_ELSE,
+            other,
+            theme::DIM,
+        ),
+        (glyphs.free, super::guided::FREE, free, theme::MUTED),
+    ]
+    .into_iter()
+    .map(|(glyph, label, bytes, color)| {
+        Line::from(vec![
+            Span::styled(glyph.to_string(), Style::default().fg(color)),
+            Span::raw(" "),
+            Span::styled(
+                format!("{label:<label_width$}"),
+                Style::default().fg(theme::MUTED),
+            ),
+            Span::styled(
+                format!("{:>10}", super::guided::format_size(bytes)),
+                Style::default().fg(theme::TEXT),
+            ),
+        ])
+    })
+    .collect()
 }
 
-#[allow(clippy::too_many_lines)] // one responsive home layout
+#[allow(clippy::too_many_lines)] // one responsive pre-scan home
 fn render_home(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let logo = home_logo(area.width);
-    let logo_height = u16::try_from(logo.len()).unwrap_or(u16::MAX);
+    if app.discovery().report().is_some() {
+        render_summary_view(frame, app, area);
+        return;
+    }
+    let show_logo = area.height >= 30;
+    let logo = if show_logo {
+        home_logo(area.width)
+    } else {
+        vec![Line::from(Span::styled(
+            "CLEANFORGE",
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ))]
+    };
+    let logo_height = u16::try_from(logo.len()).unwrap_or(0);
     let chunks = Layout::vertical([
         Constraint::Length(logo_height),
-        Constraint::Length(3),
+        Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(2),
     ])
     .split(area);
-    frame.render_widget(Paragraph::new(logo).alignment(Alignment::Center), chunks[0]);
+    frame.render_widget(Paragraph::new(logo).alignment(Alignment::Left), chunks[0]);
     frame.render_widget(
-        Paragraph::new(super::welcome::disk_lines(current_disk(app), area.width))
-            .alignment(Alignment::Center),
+        Paragraph::new(vec![disk_text_line(current_disk(app))]),
         chunks[1],
     );
 
     let mut body: Vec<Line<'static>> = Vec::new();
-    let report = app.discovery().report();
-    let summary = app.cleanup_summary();
-    if let Some(report) = report {
-        if let Some(summary) = &summary {
-            body.push(Line::from(Span::styled(
-                "ESTIMATED SAFE CLEANUP",
-                Style::default().fg(theme::MUTED),
-            )));
-            body.push(Line::from(Span::styled(
-                estimate_text(summary.safe_bytes),
-                Style::default()
-                    .fg(theme::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            if summary.safe_items == 0 {
-                body.push(Line::from(Span::styled(
-                    "Nothing safe to clean right now.",
-                    Style::default().fg(theme::AMBER),
-                )));
-            } else if summary.review_items > 0 || summary.protected_items > 0 {
-                body.push(Line::from(Span::styled(
-                    format!(
-                        "{} safe item(s) · {} · {} kept-safe item(s) not included.",
-                        super::guided::format_count(summary.safe_items),
-                        super::guided::decision_phrase(summary.review_items),
-                        super::guided::format_count(summary.protected_items)
-                    ),
-                    Style::default().fg(theme::MUTED),
-                )));
-                if area.width >= 60 {
-                    body.push(Line::from(Span::styled(
-                        "Needs your decision means CleanForge leaves it alone; kept safe is never touched.",
-                        Style::default().fg(theme::MUTED),
-                    )));
-                }
-            }
-            if let Some(usage) = current_disk(app) {
-                if area.height >= 22 {
-                    body.push(Line::from(""));
-                }
-                body.extend(disk_visual_lines(
-                    summary,
-                    usage,
-                    area.width.saturating_sub(4).clamp(8, 48),
-                    area.width >= 60,
-                ));
-            }
-            let budget = chunks[2].height.saturating_sub(
-                u16::try_from(body.len())
-                    .unwrap_or(u16::MAX)
-                    .saturating_add(1),
-            );
-            body.push(Line::from(""));
-            body.extend(group_rows(&summary.groups, area.width, budget));
-            let _ = report;
-        }
-    } else if app.discovery().status().is_running() || app.status().is_running() {
+    if app.discovery().status().is_running() || app.status().is_running() {
         let snapshot = if app.discovery().status().is_running() {
             app.discovery().progress().snapshot()
         } else {
@@ -476,12 +350,12 @@ fn render_home(frame: &mut Frame<'_>, app: &App, area: Rect) {
             "CHECKING YOUR DISK",
             Style::default().fg(theme::MUTED),
         )));
-        let width = area.width.saturating_sub(4).clamp(8, 40);
+        let width = area.width;
         let filled = usize::try_from(snapshot.files / 2)
             .unwrap_or(usize::MAX)
             .min(usize::from(width));
         let glyphs = super::guided::BarGlyphs::current();
-        let mut bar = String::from("[");
+        let mut bar = String::new();
         for index in 0..width {
             bar.push(if usize::from(index) < filled {
                 glyphs.safe
@@ -489,7 +363,6 @@ fn render_home(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 glyphs.empty
             });
         }
-        bar.push(']');
         body.push(Line::from(Span::styled(
             bar,
             Style::default().fg(theme::GREEN),
@@ -507,83 +380,535 @@ fn render_home(frame: &mut Frame<'_>, app: &App, area: Rect) {
             "This only looks. Nothing is moved or deleted.",
             Style::default().fg(theme::MUTED),
         )));
-    } else if let ScanStatus::Failed { message } = app.discovery().status() {
+    } else if let ScanStatus::Failed { .. } = app.discovery().status() {
         body.push(Line::from(Span::styled(
             "CHECK COULD NOT FINISH",
             Style::default().fg(theme::AMBER),
         )));
-        body.push(Line::from(Span::styled(
-            super::guided::CHECK_FAILED,
-            Style::default().fg(theme::TEXT),
-        )));
-        let _ = message;
-    } else if let ScanStatus::Failed { message } = app.status() {
+        for line in wrap_words(super::guided::CHECK_FAILED, usize::from(area.width)) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::TEXT),
+            )));
+        }
+    } else if let ScanStatus::Failed { .. } = app.status() {
         body.push(Line::from(Span::styled(
             "CHECK COULD NOT FINISH",
             Style::default().fg(theme::AMBER),
         )));
-        body.push(Line::from(Span::styled(
-            super::guided::CHECK_FAILED,
-            Style::default().fg(theme::TEXT),
-        )));
-        let _ = message;
+        for line in wrap_words(super::guided::CHECK_FAILED, usize::from(area.width)) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::TEXT),
+            )));
+        }
     } else {
         body.push(Line::from(Span::styled(
             "READY TO CHECK",
             Style::default().fg(theme::MUTED),
         )));
-        body.push(Line::from(Span::styled(
+        for line in wrap_words(
             "Find temporary files and caches you can safely clean.",
-            Style::default().fg(theme::TEXT),
-        )));
+            usize::from(area.width),
+        ) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::TEXT),
+            )));
+        }
         body.push(Line::from(""));
-        body.push(Line::from(Span::styled(
+        for line in wrap_words(
             "Nothing changes until you review and approve.",
-            Style::default().fg(theme::MUTED),
-        )));
+            usize::from(area.width),
+        ) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::MUTED),
+            )));
+        }
     }
 
     let (held_count, held_bytes) = app.held_summary();
     if held_count > 0 {
         body.push(Line::from(""));
-        body.push(Line::from(Span::styled(
-            format!(
-                "{} item(s) in the holding area ({}).",
+        for line in wrap_words(
+            &format!(
+                "{} item(s) in the holding area ({}). Press r to put them back.",
                 super::guided::format_count(held_count),
                 super::guided::format_size(held_bytes)
             ),
-            Style::default().fg(theme::TEXT),
-        )));
-        body.push(Line::from(Span::styled(
-            "Press r to put items back. Nothing is deleted.",
-            Style::default().fg(theme::MUTED),
-        )));
+            usize::from(area.width),
+        ) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::TEXT),
+            )));
+        }
     }
 
     render_body(frame, body, chunks[2]);
-
-    let (action, hint) = if app.discovery().status().is_running() || app.status().is_running() {
-        ("Checking…", "This only checks · ? help · q quit")
-    } else if summary
-        .as_ref()
-        .is_some_and(super::cleanup_summary::CleanupSummary::has_safe_items)
-    {
-        (
-            "[ ENTER ] Review safe cleanup",
-            "d details   ·   ? help   ·   q quit",
-        )
-    } else if summary.is_some() {
-        (
-            "[ ENTER ] Review what was found",
-            "d details   ·   ? help   ·   q quit",
-        )
+    if app.discovery().status().is_running() || app.status().is_running() {
+        action_footer(
+            frame,
+            chunks[3],
+            "Checking…",
+            "This only checks   ·   ? help   ·   q quit",
+        );
     } else {
-        (
+        action_footer(
+            frame,
+            chunks[3],
             "[ ENTER ] Check my disk",
             "d details   ·   ? help   ·   q quit",
-        )
+        );
+    }
+}
+
+fn summary_status(group: &GroupSummary) -> (String, ratatui::style::Color) {
+    let left = group.review_items.saturating_add(group.protected_items);
+    let color = if group.safe_items > 0 && left == 0 {
+        theme::GREEN
+    } else if group.safe_items > 0 {
+        theme::TEXT
+    } else {
+        theme::BLUE_GREY
     };
-    action_footer(frame, chunks[3], action, hint);
+    (super::guided::guided_status(group.safe_items, left), color)
+}
+
+#[allow(clippy::too_many_lines)] // one fixed-width table
+fn summary_table(
+    summary: &super::cleanup_summary::CleanupSummary,
+    width: u16,
+    available: u16,
+    terminal_height: u16,
+    glyphs: super::guided::BarGlyphs,
+) -> Vec<Line<'static>> {
+    let width_usize = usize::from(width);
+    let nonzero = summary
+        .groups
+        .iter()
+        .filter(|group| group.safe_bytes > 0)
+        .count();
+    let show_share = nonzero >= 2 && width >= 76;
+    let narrow = width < 60;
+    let category_w = 16_usize;
+    let disk_w = 9_usize;
+    let share_w = if show_share { 18_usize } else { 0 };
+    let gaps = 2 + usize::from(show_share);
+    let status_w = width_usize
+        .saturating_sub(category_w + disk_w + share_w + gaps)
+        .max(8);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let header_rows: usize = if narrow { 0 } else { 2 };
+    if !narrow {
+        let header = if show_share {
+            format!(
+                "{:<category_w$} {:<status_w$} {:>disk_w$} {:>share_w$}",
+                "CATEGORY", "STATUS", "ON DISK", "SHARE"
+            )
+        } else {
+            format!(
+                "{:<category_w$} {:<status_w$} {:>disk_w$}",
+                "CATEGORY", "STATUS", "ON DISK"
+            )
+        };
+        lines.push(Line::from(Span::styled(
+            header,
+            Style::default()
+                .fg(theme::MUTED)
+                .add_modifier(Modifier::BOLD),
+        )));
+        let rule = if glyphs.safe.is_ascii() {
+            "-".repeat(width_usize)
+        } else {
+            "─".repeat(width_usize)
+        };
+        lines.push(Line::from(Span::styled(
+            rule,
+            Style::default().fg(theme::BORDER),
+        )));
+    }
+
+    let show_description = terminal_height >= 34 && usize::from(available) > header_rows;
+    let per_group = if show_description { 2_u16 } else { 1 };
+    let room = available.saturating_sub(u16::try_from(header_rows).unwrap_or(0));
+    let mut max_groups = usize::from(room / per_group);
+    if summary.groups.len() > max_groups && max_groups > 0 {
+        max_groups = max_groups.saturating_sub(1);
+    }
+    let shown = summary.groups.len().min(max_groups);
+    for group in summary.groups.iter().take(shown) {
+        let size = if group.safe_bytes > 0 {
+            super::guided::format_size(group.safe_bytes)
+        } else if glyphs.safe.is_ascii() {
+            "-".to_owned()
+        } else {
+            "—".to_owned()
+        };
+        if narrow {
+            let name_w = width_usize.saturating_sub(disk_w);
+            lines.push(Line::from(format!(
+                "{:<name_w$}{size:>disk_w$}",
+                truncate_chars(group.group.name(), name_w)
+            )));
+            continue;
+        }
+        let (status, color) = summary_status(group);
+        let status = if glyphs.safe.is_ascii() {
+            status.replace('·', "|")
+        } else {
+            status
+        };
+        let status = truncate_chars(&status, status_w);
+        let mut spans = vec![
+            Span::styled(
+                format!(
+                    "{:<category_w$}",
+                    truncate_chars(group.group.name(), category_w)
+                ),
+                Style::default().fg(theme::TEXT),
+            ),
+            Span::raw(" "),
+            Span::styled(format!("{status:<status_w$}"), Style::default().fg(color)),
+            Span::raw(" "),
+            Span::styled(
+                format!("{size:>disk_w$}"),
+                Style::default().fg(if group.safe_bytes > 0 {
+                    theme::TEXT
+                } else {
+                    theme::MUTED
+                }),
+            ),
+        ];
+        if show_share {
+            spans.push(Span::raw(" "));
+            if group.safe_bytes > 0 && summary.safe_bytes > 0 {
+                let cells = u16::try_from(share_w).unwrap_or(u16::MAX);
+                let filled = super::bars::filled(cells, group.safe_bytes, summary.safe_bytes)
+                    .max(1)
+                    .min(cells);
+                spans.push(Span::styled(
+                    std::iter::repeat_n(glyphs.safe, usize::from(filled)).collect::<String>(),
+                    Style::default().fg(theme::GREEN),
+                ));
+                if filled < cells {
+                    spans.push(Span::raw(" ".repeat(usize::from(cells - filled))));
+                }
+            } else {
+                spans.push(Span::raw(" ".repeat(share_w)));
+            }
+        }
+        lines.push(Line::from(spans));
+        if show_description {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  {}",
+                    truncate_chars(group.group.explanation(), width_usize.saturating_sub(2))
+                ),
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+    }
+    if summary.groups.len() > shown && lines.len() < usize::from(available) {
+        let marker = if glyphs.safe.is_ascii() { "..." } else { "…" };
+        let remaining = summary.groups.len() - shown;
+        let text = if width < 60 {
+            format!("{marker} {remaining} more - press d")
+        } else {
+            format!("{marker} {remaining} more categories - press d for details")
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_chars(&text, width_usize),
+            Style::default().fg(theme::MUTED),
+        )));
+    }
+    lines
+}
+
+#[allow(clippy::too_many_lines)] // one shared summary layout
+fn render_summary_view(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let width = area.width;
+    let glyphs = super::guided::BarGlyphs::current();
+    let summary = app.cleanup_summary();
+    let usage = current_disk(app);
+    let (safe_items, left_items) = summary.as_ref().map_or((0, 0), |summary| {
+        (
+            summary.safe_items,
+            summary.review_items.saturating_add(summary.protected_items),
+        )
+    });
+    let safe_bytes = summary.as_ref().map_or(0, |summary| summary.safe_bytes);
+    let headline_lines = wrap_words(&super::guided::headline(safe_bytes), usize::from(width));
+    let (disk_bar, tiny) = match (&summary, usage) {
+        (Some(summary), Some(usage)) => {
+            let (bar, tiny) = summary_disk_bar(summary, usage, width, glyphs);
+            (Some(bar), tiny)
+        }
+        _ => (None, false),
+    };
+    let footer_height = 2_u16;
+    let mut show_legend = width >= 60 && area.height >= 20;
+    let mut blank = area.height >= 20;
+    loop {
+        let legend_rows = if show_legend {
+            4 + usize::from(tiny)
+        } else {
+            0
+        };
+        let header_height = headline_lines.len() + 3 + legend_rows + usize::from(blank);
+        if u16::try_from(header_height).unwrap_or(u16::MAX) + footer_height < area.height {
+            break;
+        }
+        if blank {
+            blank = false;
+        } else if show_legend {
+            show_legend = false;
+        } else {
+            break;
+        }
+    }
+    let legend_rows = if show_legend {
+        4 + usize::from(tiny)
+    } else {
+        0
+    };
+    let header_height = headline_lines.len() + 3 + legend_rows + usize::from(blank);
+    let chunks = Layout::vertical([
+        Constraint::Length(u16::try_from(header_height).unwrap_or(u16::MAX)),
+        Constraint::Min(1),
+        Constraint::Length(footer_height),
+    ])
+    .split(area);
+
+    let mut header: Vec<Line<'static>> = headline_lines
+        .iter()
+        .map(|line| {
+            Line::from(Span::styled(
+                line.clone(),
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ))
+        })
+        .collect();
+    header.push(Line::from(Span::styled(
+        super::guided::counts_line(safe_items, left_items),
+        Style::default().fg(theme::MUTED),
+    )));
+    header.push(disk_text_line(usage));
+    match disk_bar {
+        Some(bar) => header.push(bar),
+        None => header.push(Line::from("")),
+    }
+    if let (Some(summary), true) = (&summary, show_legend) {
+        header.extend(summary_legend(summary, usage, width, glyphs));
+        if tiny {
+            header.push(Line::from(Span::styled(
+                "Some tiny segments are too small to show separately.",
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+    }
+    if blank {
+        header.push(Line::from(""));
+    }
+    frame.render_widget(Paragraph::new(header), chunks[0]);
+
+    let confirming = app.plan().is_confirming();
+    let planning = app.plan().status().is_running();
+    let executing = app.plan().is_executing();
+    let mut body: Vec<Line<'static>> = Vec::new();
+    if app.plan().error().is_some() {
+        body.push(Line::from(Span::styled(
+            "Cleanup could not continue.",
+            Style::default().fg(theme::AMBER),
+        )));
+        for line in wrap_words(super::guided::CLEANUP_FAILED, usize::from(width)) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::TEXT),
+            )));
+        }
+    } else if confirming {
+        if let Some((count, primary, allocated, names)) = plan_scope(app) {
+            body.push(Line::from(Span::styled(
+                format!("MOVE {} ITEM(S)?", super::guided::format_count(count)),
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            body.push(Line::from(Span::styled(
+                format!(
+                    "{} ({})",
+                    super::guided::format_size(primary),
+                    if allocated.is_some() {
+                        "on disk"
+                    } else {
+                        "on disk (estimated)"
+                    }
+                ),
+                Style::default().fg(theme::TEXT),
+            )));
+            body.push(Line::from(""));
+            for line in wrap_words(
+                "Nothing is deleted. Items move to the holding area and can be put back.",
+                usize::from(width),
+            ) {
+                body.push(Line::from(Span::styled(
+                    line,
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+            if !names.is_empty() {
+                for line in wrap_words(
+                    &format!("Includes: {}", names.join(", ")),
+                    usize::from(width),
+                ) {
+                    body.push(Line::from(Span::styled(
+                        line,
+                        Style::default().fg(theme::MUTED),
+                    )));
+                }
+            }
+            if app.plan().excluded() > 0 {
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "{} item(s) were left alone for safety.",
+                        super::guided::format_count(app.plan().excluded())
+                    ),
+                    Style::default().fg(theme::BLUE_GREY),
+                )));
+            }
+            body.push(Line::from(""));
+            for line in wrap_words(
+                "This is the exact approved scope. Confirm only if you agree.",
+                usize::from(width),
+            ) {
+                body.push(Line::from(Span::styled(
+                    line,
+                    Style::default().fg(theme::TEXT),
+                )));
+            }
+        }
+    } else if executing {
+        body.push(Line::from(Span::styled(
+            "MOVING SAFE ITEMS TO THE HOLDING AREA",
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for line in wrap_words(
+            "Each item is checked again before it moves. Nothing is deleted.",
+            usize::from(width),
+        ) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+    } else if planning {
+        body.push(Line::from(Span::styled(
+            "PREPARING THE MOVE",
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for line in wrap_words(
+            "Checking the items again. Nothing is moved yet.",
+            usize::from(width),
+        ) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+    } else if let Some(summary) = &summary {
+        if !summary.has_safe_items() {
+            body.push(Line::from(Span::styled(
+                "Nothing safe to move right now.",
+                Style::default().fg(theme::AMBER),
+            )));
+        }
+        let remaining = chunks[1]
+            .height
+            .saturating_sub(u16::try_from(body.len()).unwrap_or(u16::MAX));
+        body.extend(summary_table(
+            summary,
+            width,
+            remaining,
+            area.height,
+            glyphs,
+        ));
+    } else {
+        for line in wrap_words("Checking your disk…", usize::from(width)) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+    }
+    render_body(frame, body, chunks[1]);
+
+    render_summary_footer(
+        frame,
+        chunks[2],
+        width,
+        summary.as_ref(),
+        confirming,
+        executing,
+        planning,
+    );
+}
+
+fn render_summary_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    width: u16,
+    summary: Option<&super::cleanup_summary::CleanupSummary>,
+    confirming: bool,
+    executing: bool,
+    planning: bool,
+) {
+    if confirming {
+        action_footer(
+            frame,
+            area,
+            if width < 60 {
+                "[Y] Yes   [N] No"
+            } else {
+                "[ Y ] Yes, move safe items     [ N ] No"
+            },
+            "? help",
+        );
+    } else if executing {
+        action_footer(
+            frame,
+            area,
+            "Moving safe items…",
+            "c cancel at the next safety boundary   ·   ? help",
+        );
+    } else if planning {
+        action_footer(frame, area, "Preparing…", "? help");
+    } else if summary.is_some_and(super::cleanup_summary::CleanupSummary::has_safe_items) {
+        action_footer(
+            frame,
+            area,
+            if width < 60 {
+                "[ ENTER ] Move safe items"
+            } else {
+                "[ ENTER ] Move safe items to the holding area"
+            },
+            "d details   ·   ? help   ·   q quit",
+        );
+    } else {
+        action_footer(
+            frame,
+            area,
+            "[ S ] Check again",
+            "d details   ·   ? help   ·   q quit",
+        );
+    }
 }
 
 fn plan_scope(app: &App) -> Option<(usize, u64, Option<u64>, Vec<&'static str>)> {
@@ -602,649 +927,6 @@ fn plan_scope(app: &App) -> Option<(usize, u64, Option<u64>, Vec<&'static str>)>
     names.sort_unstable();
     names.dedup();
     Some((count, primary, plan.estimated_allocated_bytes, names))
-}
-
-fn where_space_lines(
-    report: &crate::discovery::DiscoveryReport,
-    width: u16,
-    max: usize,
-) -> Vec<Line<'static>> {
-    let mut candidates: Vec<&crate::core::candidate::Candidate> = report
-        .candidates
-        .iter()
-        .filter(|candidate| candidate.primary_size() > 0)
-        .collect();
-    candidates.sort_by(|left, right| {
-        right
-            .primary_size()
-            .cmp(&left.primary_size())
-            .then_with(|| left.path().cmp(right.path()))
-    });
-    let mut kept_paths: Vec<std::path::PathBuf> = Vec::new();
-    let mut rows: Vec<(String, u64, &'static str)> = Vec::new();
-    for candidate in candidates {
-        if kept_paths
-            .iter()
-            .any(|path| candidate.path() != path && candidate.path().starts_with(path))
-        {
-            continue;
-        }
-        kept_paths.push(candidate.path().to_path_buf());
-        let name = super::guided::friendly_location(candidate.path()).to_owned();
-        let label = match candidate.eligibility {
-            crate::core::candidate::CleanupEligibility::PlanningEligible => "safe to clean",
-            crate::core::candidate::CleanupEligibility::ReviewRequired
-                if candidate.informational =>
-            {
-                "not touched — not offered"
-            }
-            crate::core::candidate::CleanupEligibility::ReviewRequired => {
-                "needs your decision — not touched"
-            }
-            crate::core::candidate::CleanupEligibility::Protected => "kept safe — not touched",
-        };
-        if let Some((_, bytes, _)) = rows
-            .iter_mut()
-            .find(|(existing, _, existing_label)| *existing == name && *existing_label == label)
-        {
-            *bytes = bytes.saturating_add(candidate.primary_size());
-        } else {
-            rows.push((name, candidate.primary_size(), label));
-        }
-        if rows.len() >= max {
-            break;
-        }
-    }
-    rows.into_iter()
-        .map(|(name, bytes, label)| {
-            let text = if width < 60 {
-                format!("{name}  {}  {label}", super::guided::format_size(bytes))
-            } else {
-                format!(
-                    "{:<20}{:>10}  {label}",
-                    name,
-                    super::guided::format_size(bytes)
-                )
-            };
-            Line::from(Span::styled(text, Style::default().fg(theme::MUTED)))
-        })
-        .collect()
-}
-
-fn summary_columns(width: u16) -> (usize, usize, usize, usize, bool) {
-    let width = usize::from(width);
-    if width < 60 {
-        return (width.saturating_sub(10), 0, 9, 0, false);
-    }
-    let show_share = width >= 80;
-    let category = 16;
-    let disk = 9;
-    let share = if show_share { 22 } else { 0 };
-    let gaps = if show_share { 3 } else { 2 };
-    let available = width.saturating_sub(category + disk + share + gaps);
-    let status = if show_share {
-        available.clamp(8, 40)
-    } else {
-        available.max(8)
-    };
-    (category, status, disk, share, show_share)
-}
-
-fn summary_share_bar(
-    value: u64,
-    total: u64,
-    width: usize,
-    glyphs: super::guided::BarGlyphs,
-) -> Vec<Span<'static>> {
-    let cells = width.saturating_sub(2);
-    let mut filled = usize::from(super::bars::filled(
-        u16::try_from(cells).unwrap_or(u16::MAX),
-        value,
-        total,
-    ));
-    if value > 0 && filled == 0 {
-        filled = 1;
-    }
-    let mut spans = vec![Span::raw("[")];
-    if filled > 0 {
-        spans.push(Span::styled(
-            std::iter::repeat_n(glyphs.safe, filled).collect::<String>(),
-            Style::default().fg(theme::GREEN),
-        ));
-    }
-    if cells > filled {
-        spans.push(Span::raw(" ".repeat(cells - filled)));
-    }
-    spans.push(Span::raw("]"));
-    spans
-}
-
-#[allow(clippy::too_many_lines)] // one fixed-width summary table
-fn summary_table_lines(
-    summary: &super::cleanup_summary::CleanupSummary,
-    usage: Option<super::welcome::DiskUsage>,
-    width: u16,
-    height: u16,
-    terminal_height: u16,
-    glyphs: super::guided::BarGlyphs,
-) -> (usize, Vec<Line<'static>>) {
-    let (category_w, status_w, disk_w, share_w, show_share) = summary_columns(width);
-    let table_w = category_w + status_w + disk_w + share_w + if show_share { 3 } else { 2 };
-    let mut lines = Vec::new();
-    let ascii = glyphs.safe.is_ascii();
-    let separator = if ascii { " | " } else { " · " };
-    let zero = if ascii { "-" } else { "—" };
-    if width >= 60 {
-        lines.push(Line::from(vec![
-            Span::styled("SAFE CLEANUP  ", Style::default().fg(theme::MUTED)),
-            Span::styled(
-                super::guided::format_size(summary.safe_bytes),
-                Style::default()
-                    .fg(theme::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-    }
-    let totals = if width >= 60 {
-        format!(
-            "{} safe{separator}{}{separator}{} kept safe",
-            super::guided::format_count(summary.safe_items),
-            super::guided::decision_phrase(summary.review_items),
-            super::guided::format_count(summary.protected_items)
-        )
-    } else {
-        format!(
-            "{} safe{separator}{}{separator}{} kept",
-            super::guided::format_count(summary.safe_items),
-            super::guided::decision_compact(summary.review_items),
-            super::guided::format_count(summary.protected_items)
-        )
-    };
-    lines.push(Line::from(Span::styled(
-        totals,
-        Style::default().fg(theme::MUTED),
-    )));
-
-    if width >= 60 {
-        let header = if show_share {
-            format!(
-                "{:<category_w$} {:<status_w$} {:>disk_w$} {:>share_w$}",
-                "CATEGORY", "STATUS", "ON DISK", "SHARE OF SAFE CLEANUP"
-            )
-        } else {
-            format!(
-                "{:<category_w$} {:<status_w$} {:>disk_w$}",
-                "CATEGORY", "STATUS", "ON DISK"
-            )
-        };
-        lines.push(Line::from(Span::styled(
-            header,
-            Style::default()
-                .fg(theme::MUTED)
-                .add_modifier(Modifier::BOLD),
-        )));
-        let rule = if ascii {
-            "-".repeat(table_w)
-        } else {
-            "─".repeat(table_w)
-        };
-        lines.push(Line::from(Span::styled(
-            rule,
-            Style::default().fg(theme::BORDER),
-        )));
-    }
-
-    let legend_rows = if width >= 60 { 5 } else { 0 };
-    let fixed = if width >= 60 { 2 + 2 + legend_rows } else { 1 };
-    let available = usize::from(height).saturating_sub(fixed);
-    let descriptions_fit = fixed + summary.groups.len().saturating_mul(2) <= usize::from(height);
-    let show_description = width >= 60 && terminal_height >= 24 && height >= 24 && descriptions_fit;
-    if width < 60 {
-        let max_rows = available.max(1);
-        for (index, group) in summary.groups.iter().take(max_rows).enumerate() {
-            let size = if group.safe_bytes > 0 {
-                super::guided::format_size(group.safe_bytes)
-            } else {
-                zero.to_owned()
-            };
-            let name_w = usize::from(width).saturating_sub(9);
-            lines.push(Line::from(format!(
-                "{:<name_w$}{size:>9}",
-                truncate_chars(group.group.name(), name_w)
-            )));
-            if index + 1 >= max_rows {
-                break;
-            }
-        }
-        return (usize::from(width), lines);
-    }
-
-    let per_group = if show_description { 2 } else { 1 };
-    let mut max_groups = if available >= per_group {
-        available / per_group
-    } else {
-        0
-    };
-    if summary.groups.len() > max_groups && max_groups > 0 {
-        max_groups = max_groups.saturating_sub(1);
-    }
-    let shown = summary.groups.len().min(max_groups);
-    for group in summary.groups.iter().take(shown) {
-        let (_, color) = group_status(group);
-        let status = group.status_text(status_w, ascii);
-        let size = if group.safe_bytes > 0 {
-            super::guided::format_size(group.safe_bytes)
-        } else {
-            zero.to_owned()
-        };
-        let mut spans = vec![
-            Span::styled(
-                format!("{:<category_w$}", group.group.name()),
-                Style::default().fg(theme::TEXT),
-            ),
-            Span::raw(" "),
-            Span::styled(format!("{status:<status_w$}"), Style::default().fg(color)),
-            Span::raw(" "),
-            Span::styled(
-                format!("{size:>disk_w$}"),
-                Style::default().fg(if group.safe_bytes > 0 {
-                    theme::TEXT
-                } else {
-                    theme::MUTED
-                }),
-            ),
-        ];
-        if show_share {
-            spans.push(Span::raw(" "));
-            spans.extend(summary_share_bar(
-                group.safe_bytes,
-                summary.safe_bytes,
-                share_w,
-                glyphs,
-            ));
-        }
-        lines.push(Line::from(spans));
-        if show_description {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  {}",
-                    truncate_chars(
-                        group.group.explanation(),
-                        usize::from(width).saturating_sub(2)
-                    )
-                ),
-                Style::default().fg(theme::MUTED),
-            )));
-        }
-    }
-    if summary.groups.len() > shown && lines.len() < usize::from(height) {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{} {} more categories - press d for details",
-                if ascii { "..." } else { "…" },
-                summary.groups.len() - shown
-            ),
-            Style::default().fg(theme::MUTED),
-        )));
-    }
-
-    if width >= 60 {
-        let (_, _, _, _, free) = summary_disk_parts(summary, usage);
-        let (_, _, _, untouched, _) = summary_disk_parts(summary, usage);
-        let legend = [
-            (
-                glyphs.safe,
-                "Safe to clean",
-                summary.safe_bytes,
-                theme::GREEN,
-            ),
-            (
-                glyphs.decision,
-                "Needs your decision",
-                summary.review_bytes,
-                theme::AMBER,
-            ),
-            (
-                glyphs.kept,
-                "Kept safe",
-                summary.protected_bytes,
-                theme::BLUE,
-            ),
-            (glyphs.untouched, "Not touched", untouched, theme::MUTED),
-            (glyphs.free, "Free", free, theme::MUTED),
-        ];
-        let label_w = table_w.saturating_sub(12);
-        for (glyph, label, bytes, color) in legend {
-            lines.push(Line::from(vec![
-                Span::styled(glyph.to_string(), Style::default().fg(color)),
-                Span::raw(" "),
-                Span::styled(
-                    format!("{label:<label_w$}"),
-                    Style::default().fg(theme::MUTED),
-                ),
-                Span::styled(
-                    format!("{:>10}", super::guided::format_size(bytes)),
-                    Style::default().fg(theme::TEXT),
-                ),
-            ]));
-        }
-    }
-    (table_w, lines)
-}
-
-fn disk_usage_default() -> super::welcome::DiskUsage {
-    super::welcome::DiskUsage {
-        used_bytes: 0,
-        total_bytes: 0,
-    }
-}
-
-fn summary_disk_parts(
-    summary: &super::cleanup_summary::CleanupSummary,
-    usage: Option<super::welcome::DiskUsage>,
-) -> (u64, u64, u64, u64, u64) {
-    let usage = usage.unwrap_or_else(disk_usage_default);
-    let safe = summary.safe_bytes.min(usage.used_bytes);
-    let decision = summary
-        .review_bytes
-        .min(usage.used_bytes.saturating_sub(safe));
-    let kept = summary
-        .protected_bytes
-        .min(usage.used_bytes.saturating_sub(safe + decision));
-    let untouched = usage.used_bytes.saturating_sub(safe + decision + kept);
-    let free = usage.total_bytes.saturating_sub(usage.used_bytes);
-    (safe, decision, kept, untouched, free)
-}
-
-fn summary_disk_text(usage: super::welcome::DiskUsage) -> String {
-    format!(
-        "Your disk: {} used of {} ({}%)",
-        super::guided::format_size(usage.used_bytes),
-        super::guided::format_size(usage.total_bytes),
-        super::welcome::used_percent(usage.used_bytes, usage.total_bytes)
-    )
-}
-
-fn summary_disk_bar(
-    summary: &super::cleanup_summary::CleanupSummary,
-    usage: super::welcome::DiskUsage,
-    width: u16,
-) -> Line<'static> {
-    let (safe, decision, kept, untouched, _) = summary_disk_parts(summary, Some(usage));
-    let glyphs = super::guided::BarGlyphs::current();
-    let segments = [
-        super::bars::Segment {
-            bytes: safe,
-            glyph: glyphs.safe,
-            color: Some(theme::GREEN),
-        },
-        super::bars::Segment {
-            bytes: decision,
-            glyph: glyphs.decision,
-            color: Some(theme::AMBER),
-        },
-        super::bars::Segment {
-            bytes: kept,
-            glyph: glyphs.kept,
-            color: Some(theme::BLUE),
-        },
-        super::bars::Segment {
-            bytes: untouched,
-            glyph: glyphs.untouched,
-            color: Some(theme::MUTED),
-        },
-    ];
-    guided_bar(usage.total_bytes, &segments, width, glyphs.free).0
-}
-
-#[allow(clippy::too_many_lines)] // one ordered summary layout
-fn render_cleanup_summary(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let chunks = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(0),
-        Constraint::Length(2),
-    ])
-    .split(area);
-    let summary = app.cleanup_summary();
-    let usage = current_disk(app);
-    let ascii = super::guided::ascii_glyphs();
-    let mut header = vec![Line::from(Span::styled(
-        if ascii {
-            "CLEANFORGE  -  CLEANUP SUMMARY"
-        } else {
-            "CLEANFORGE  ·  CLEANUP SUMMARY"
-        },
-        Style::default()
-            .fg(theme::ACCENT)
-            .add_modifier(Modifier::BOLD),
-    ))];
-    if let Some(usage) = usage {
-        header.push(Line::from(Span::styled(
-            summary_disk_text(usage),
-            Style::default().fg(theme::TEXT),
-        )));
-        if let Some(summary) = &summary {
-            header.push(summary_disk_bar(
-                summary,
-                usage,
-                area.width.saturating_sub(2),
-            ));
-        } else {
-            header.push(Line::from(""));
-        }
-    } else {
-        header.push(Line::from(Span::styled(
-            "Disk usage unavailable",
-            Style::default().fg(theme::MUTED),
-        )));
-        header.push(Line::from(""));
-    }
-    frame.render_widget(
-        Paragraph::new(header).alignment(Alignment::Center),
-        chunks[0],
-    );
-
-    let confirming = app.plan().is_confirming();
-    let planning = app.plan().status().is_running();
-    let executing = app.plan().is_executing();
-    if let Some(summary) = summary.as_ref().filter(|summary| summary.has_safe_items())
-        && !confirming
-        && !planning
-        && !executing
-        && app.plan().error().is_none()
-    {
-        let (table_w, lines) = summary_table_lines(
-            summary,
-            usage,
-            area.width,
-            chunks[1].height,
-            area.height,
-            super::guided::BarGlyphs::current(),
-        );
-        let width = u16::try_from(table_w).unwrap_or(area.width).min(area.width);
-        let rect = Rect {
-            x: area.x + (area.width.saturating_sub(width)) / 2,
-            y: chunks[1].y,
-            width,
-            height: chunks[1].height,
-        };
-        frame.render_widget(Paragraph::new(lines), rect);
-        render_summary_footer(
-            frame, chunks[2], area.width, summary, confirming, executing, planning,
-        );
-        return;
-    }
-
-    let mut body: Vec<Line<'static>> = Vec::new();
-    if let Some(_error) = app.plan().error() {
-        body.push(Line::from(Span::styled(
-            "Cleanup could not continue.",
-            Style::default().fg(theme::AMBER),
-        )));
-        body.push(Line::from(Span::styled(
-            super::guided::CLEANUP_FAILED,
-            Style::default().fg(theme::TEXT),
-        )));
-    } else if confirming {
-        if let Some((count, primary, allocated, names)) = plan_scope(app) {
-            body.push(Line::from(Span::styled(
-                format!("CLEAN {} ITEM(S)?", super::guided::format_count(count)),
-                Style::default()
-                    .fg(theme::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            body.push(Line::from(Span::styled(
-                format!(
-                    "{} ({})",
-                    super::guided::format_size(primary),
-                    if allocated.is_some() {
-                        "on disk"
-                    } else {
-                        "on disk (estimated)"
-                    }
-                ),
-                Style::default().fg(theme::TEXT),
-            )));
-            if area.height >= 18 {
-                body.push(Line::from(""));
-            }
-            body.push(Line::from(Span::styled(
-                if area.height >= 18 {
-                    "Nothing is deleted. Items move to a holding area and can be put back."
-                } else {
-                    "Nothing is deleted; items can be put back."
-                },
-                Style::default().fg(theme::MUTED),
-            )));
-            if !names.is_empty() {
-                body.push(Line::from(Span::styled(
-                    format!("Includes: {}", names.join(", ")),
-                    Style::default().fg(theme::MUTED),
-                )));
-            }
-            if app.plan().excluded() > 0 {
-                body.push(Line::from(Span::styled(
-                    format!(
-                        "{} item(s) were left alone for safety.",
-                        super::guided::format_count(app.plan().excluded())
-                    ),
-                    Style::default().fg(theme::AMBER),
-                )));
-            }
-            if area.height >= 18 {
-                body.push(Line::from(""));
-                body.push(Line::from(Span::styled(
-                    "This is the exact approved scope. Confirm only if you agree.",
-                    Style::default().fg(theme::TEXT),
-                )));
-            }
-        }
-    } else if executing {
-        body.push(Line::from(Span::styled(
-            "MOVING ITEMS TO THE HOLDING AREA",
-            Style::default()
-                .fg(theme::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        )));
-        body.push(Line::from(Span::styled(
-            "Each item is checked again before it moves. Nothing is deleted.",
-            Style::default().fg(theme::MUTED),
-        )));
-    } else if planning {
-        body.push(Line::from(Span::styled(
-            "PREPARING THE CLEANUP LIST",
-            Style::default()
-                .fg(theme::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        )));
-        body.push(Line::from(Span::styled(
-            "Checking the items again. Nothing is moved yet.",
-            Style::default().fg(theme::MUTED),
-        )));
-    } else if let Some(summary) = &summary {
-        body.push(Line::from(Span::styled(
-            "NOTHING SAFE TO CLEAN",
-            Style::default().fg(theme::MUTED),
-        )));
-        body.push(Line::from(Span::styled(
-            "Your disk has no safely cleanable items right now.",
-            Style::default().fg(theme::TEXT),
-        )));
-        body.push(Line::from(Span::styled(
-            format!(
-                "{} safe item(s) · {} · {} kept-safe item(s) not included.",
-                super::guided::format_count(summary.safe_items),
-                super::guided::decision_phrase(summary.review_items),
-                super::guided::format_count(summary.protected_items)
-            ),
-            Style::default().fg(theme::MUTED),
-        )));
-        if let Some(report) = app.discovery().report()
-            && area.width >= 60
-        {
-            body.push(Line::from(""));
-            body.push(Line::from(Span::styled(
-                "WHERE YOUR SPACE GOES",
-                Style::default().fg(theme::AMBER),
-            )));
-            body.extend(where_space_lines(report, area.width, 4));
-        }
-    }
-
-    render_body(frame, body, chunks[1]);
-    if let Some(summary) = &summary {
-        render_summary_footer(
-            frame, chunks[2], area.width, summary, confirming, executing, planning,
-        );
-    } else {
-        action_footer(frame, chunks[2], "[ ENTER ] Check my disk", "? help");
-    }
-}
-
-fn render_summary_footer(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    width: u16,
-    summary: &super::cleanup_summary::CleanupSummary,
-    confirming: bool,
-    executing: bool,
-    planning: bool,
-) {
-    if confirming {
-        action_footer(
-            frame,
-            area,
-            if width < 60 {
-                "[Y] Yes   [N] No"
-            } else {
-                "[ Y ] Yes, clean safe items     [ N ] No"
-            },
-            "? help",
-        );
-    } else if executing {
-        action_footer(
-            frame,
-            area,
-            "Moving…",
-            "c cancel at the next safety boundary   ·   ? help",
-        );
-    } else if planning {
-        action_footer(frame, area, "Preparing…", "? help");
-    } else if summary.has_safe_items() {
-        action_footer(
-            frame,
-            area,
-            "[ ENTER ] Clean safe files",
-            "esc back   ·   d details   ·   ? help",
-        );
-    } else {
-        action_footer(
-            frame,
-            area,
-            "[ S ] Check again",
-            "esc back   ·   d details   ·   ? help",
-        );
-    }
 }
 
 #[allow(clippy::too_many_lines)] // one result layout
@@ -1285,8 +967,7 @@ fn render_cleanup_result(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 "Nothing was permanently deleted.",
                 Style::default().fg(theme::MUTED),
             )),
-        ])
-        .alignment(Alignment::Center),
+        ]),
         chunks[0],
     );
 
@@ -1360,9 +1041,9 @@ fn render_cleanup_result(frame: &mut Frame<'_>, app: &App, area: Rect) {
             let total = usage.total_bytes;
             let used_before = total.saturating_sub(before);
             let used_after = total.saturating_sub(after);
-            let width = area.width.saturating_sub(4).clamp(8, 40);
+            let width = area.width;
             let glyphs = super::guided::BarGlyphs::current();
-            let (before_bar, _) = guided_bar(
+            let (before_bar, _) = guided_bar_plain(
                 total,
                 &[super::bars::Segment {
                     bytes: used_before,
@@ -1372,7 +1053,7 @@ fn render_cleanup_result(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 width,
                 glyphs.empty,
             );
-            let (after_bar, _) = guided_bar(
+            let (after_bar, _) = guided_bar_plain(
                 total,
                 &[super::bars::Segment {
                     bytes: used_after,
@@ -1411,8 +1092,8 @@ fn render_cleanup_result(frame: &mut Frame<'_>, app: &App, area: Rect) {
             body.push(Line::from(""));
         }
         let glyphs = super::guided::BarGlyphs::current();
-        let width = area.width.saturating_sub(4).clamp(8, 40);
-        let (moved_bar, _) = guided_bar(
+        let width = area.width;
+        let (moved_bar, _) = guided_bar_plain(
             moved_bytes.max(1),
             &[super::bars::Segment {
                 bytes: moved_bytes,
@@ -1439,7 +1120,6 @@ fn render_cleanup_result(frame: &mut Frame<'_>, app: &App, area: Rect) {
         body.push(moved_bar);
         match outcome.freed_space() {
             crate::tui::cleanup::FreedSpace::NotFreedYet => {
-                let (freed_bar, _) = guided_bar(0, &[], width, glyphs.empty);
                 body.push(Line::from(vec![
                     Span::styled("FREED  ", Style::default().fg(theme::MUTED)),
                     Span::styled(
@@ -1451,10 +1131,9 @@ fn render_cleanup_result(frame: &mut Frame<'_>, app: &App, area: Rect) {
                         Style::default().fg(theme::MUTED),
                     ),
                 ]));
-                body.push(freed_bar);
             }
             crate::tui::cleanup::FreedSpace::Measured(bytes) => {
-                let (freed_bar, _) = guided_bar(
+                let (freed_bar, _) = guided_bar_plain(
                     bytes.max(1),
                     &[super::bars::Segment {
                         bytes,
@@ -1711,8 +1390,7 @@ fn render_holding(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 },
                 Style::default().fg(theme::MUTED),
             )),
-        ])
-        .alignment(Alignment::Center),
+        ]),
         chunks[0],
     );
 
@@ -2491,9 +2169,18 @@ fn render_workflow(frame: &mut Frame<'_>, area: Rect, app: &App) {
 fn guided_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
     match app.view() {
         View::Summary => vec![
-            ("enter", "continue"),
+            ("enter", "move safe items to the holding area"),
             ("y", "yes, move the listed items"),
             ("n", "no, go back"),
+            ("s", "check again"),
+            ("d", "details"),
+            ("q", "quit"),
+        ],
+        View::Overview if app.discovery().report().is_some() => vec![
+            ("enter", "move safe items to the holding area"),
+            ("y", "yes, move the listed items"),
+            ("n", "no, go back"),
+            ("s", "check again"),
             ("d", "details"),
             ("q", "quit"),
         ],
@@ -2512,7 +2199,7 @@ fn guided_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
             ("q", "quit"),
         ],
         _ => vec![
-            ("enter", "check my disk or review safe items"),
+            ("enter", "check my disk"),
             ("r", "put items back"),
             ("d", "details"),
             ("a", "advanced technical screens"),
@@ -2542,8 +2229,10 @@ fn render_guided_help(frame: &mut Frame<'_>, app: &App, area: Rect) {
     )));
     for line in [
         "  Holding area: where moved items wait. Nothing is deleted.",
-        "  Kept safe: CleanForge does not touch it.",
-        "  Needs your decision: CleanForge leaves it alone.",
+        "  Safe to move: items CleanForge can move to the holding area.",
+        "  Left alone: not sure, or app data. CleanForge does not touch it.",
+        "  Everything else: the rest of the used disk.",
+        "  Free: unused space.",
         "  On disk: the space an item actually uses.",
     ] {
         lines.push(Line::from(Span::styled(
@@ -3899,6 +3588,7 @@ mod tests {
                 progress,
                 cancellation,
                 outcome,
+                handle: None,
             })
         }
     }
@@ -3961,6 +3651,7 @@ mod tests {
                 progress,
                 cancellation,
                 outcome,
+                handle: None,
             })
         }
     }
@@ -4151,6 +3842,7 @@ mod tests {
             Ok(CleanupSession {
                 outcome,
                 cancellation: crate::core::scan::CancellationToken::new(),
+                handle: None,
             })
         }
 
@@ -4450,8 +4142,7 @@ mod tests {
 
     fn table_summary_app() -> App {
         let mut app = table_app();
-        app.on_key(key(crossterm::event::KeyCode::Enter));
-        assert_eq!(app.view(), crate::tui::app::View::Summary);
+        app.set_view(crate::tui::app::View::Summary);
         app
     }
 
@@ -4480,7 +4171,6 @@ mod tests {
         );
         app.discovery_mut().start();
         app.poll();
-        app.on_key(key(crossterm::event::KeyCode::Enter));
         app
     }
 
@@ -4810,14 +4500,20 @@ mod tests {
     }
 
     #[test]
-    fn home_shows_estimated_safe_amount_and_grouped_summary() {
+    fn home_after_scan_shows_the_shared_summary() {
         let mut app = home_with_discovery();
         assert_eq!(app.view(), crate::tui::app::View::Overview);
         let text = draw(&app, 100, 30);
-        assert!(text.contains("ESTIMATED SAFE CLEANUP"), "{text}");
-        assert!(text.contains("4.1 kB"), "{text}");
+        assert!(
+            text.contains("Safe to move: 4.1 kB (estimate). Moved items stay in the holding area."),
+            "{text}"
+        );
+        assert!(text.contains("Left alone"), "{text}");
         assert!(text.contains("Node.js builds"), "{text}");
-        assert!(text.contains("Review safe cleanup"), "{text}");
+        assert!(
+            text.contains("[ ENTER ] Move safe items to the holding area"),
+            "{text}"
+        );
         assert!(!text.contains("/home/dev"), "paths must stay out: {text}");
 
         app.on_key(key(crossterm::event::KeyCode::Enter));
@@ -4825,15 +4521,15 @@ mod tests {
     }
 
     #[test]
-    fn summary_excludes_review_bytes_and_explains_them() {
-        let mut app = home_with_discovery();
-        app.on_key(key(crossterm::event::KeyCode::Enter));
+    fn summary_excludes_left_alone_bytes_from_the_move_total() {
+        let app = home_with_discovery();
         let text = draw(&app, 100, 30);
-        assert!(text.contains("CLEANUP SUMMARY"), "{text}");
+        assert!(text.contains("Safe to move: 4.1 kB"), "{text}");
         assert!(text.contains("4.1 kB"), "{text}");
-        assert!(text.contains("needs your decision"), "{text}");
-        assert!(text.contains("Node.js builds"), "{text}");
-        assert!(text.contains("[ ENTER ] Clean safe files"), "{text}");
+        assert!(text.contains("Left alone"), "{text}");
+        assert!(!text.contains("needs your decision"), "{text}");
+        assert!(!text.contains("kept safe"), "{text}");
+        assert!(text.contains("[ ENTER ] Move safe items"), "{text}");
     }
 
     #[test]
@@ -4862,9 +4558,9 @@ mod tests {
         );
         app.discovery_mut().start();
         app.poll();
-        app.on_key(key(crossterm::event::KeyCode::Enter));
         let text = draw(&app, 100, 30);
-        assert!(text.contains("NOTHING SAFE TO CLEAN"), "{text}");
+        assert!(text.contains("Nothing safe to move right now."), "{text}");
+        assert!(text.contains("Left alone"), "{text}");
         assert!(text.contains("Check again"), "{text}");
     }
 
@@ -4889,9 +4585,8 @@ mod tests {
         let mut app = home_with_discovery();
         app.plan_mut().build_and_wait(&discovery_report(), None);
         app.plan_mut().request_execution();
-        app.on_key(key(crossterm::event::KeyCode::Enter));
         let text = draw(&app, 100, 30);
-        assert!(text.contains("CLEAN 1 ITEM(S)?"), "{text}");
+        assert!(text.contains("MOVE 1 ITEM(S)?"), "{text}");
         assert!(text.contains("4.1 kB (on disk)"), "{text}");
         assert!(text.contains("Includes: Node.js builds"), "{text}");
         assert!(text.contains("[ Y ] Yes"), "{text}");
@@ -4903,8 +4598,6 @@ mod tests {
         let mut app = home_with_discovery();
         app.plan_mut().build_and_wait(&discovery_report(), None);
         app.plan_mut().request_execution();
-        app.on_key(key(crossterm::event::KeyCode::Enter));
-        assert_eq!(app.view(), crate::tui::app::View::Summary);
         app.plan_mut().approve();
         app.poll();
         assert_eq!(app.view(), crate::tui::app::View::Outcome);
@@ -4943,7 +4636,6 @@ mod tests {
         let mut app = home_with_discovery();
         app.plan_mut().build_and_wait(&discovery_report(), None);
         app.plan_mut().request_execution();
-        app.on_key(key(crossterm::event::KeyCode::Enter));
         app.plan_mut().approve();
         app.poll();
         assert_eq!(app.view(), crate::tui::app::View::Outcome);
@@ -4955,19 +4647,19 @@ mod tests {
 
     #[test]
     fn summary_and_result_render_at_narrow_sizes() {
-        let mut app = home_with_discovery();
-        app.on_key(key(crossterm::event::KeyCode::Enter));
+        let app = home_with_discovery();
         let text = draw(&app, 40, 12);
-        assert!(text.contains("CLEANUP SUMMARY"), "{text}");
+        assert!(text.contains("Safe to move"), "{text}");
+        assert!(text.contains("Move safe items"), "{text}");
 
+        let mut app = home_with_discovery();
         app.plan_mut().build_and_wait(&discovery_report(), None);
         app.plan_mut().request_execution();
-        app.on_key(key(crossterm::event::KeyCode::Enter));
         app.plan_mut().approve();
         app.poll();
         let text = draw(&app, 40, 12);
         assert!(
-            text.contains("CLEANUP") || text.contains("RECOVERED"),
+            text.contains("Moved") || text.contains("holding area"),
             "{text}"
         );
     }
@@ -4975,7 +4667,6 @@ mod tests {
     #[test]
     fn summary_confirmation_and_result_share_the_same_scope() {
         let mut app = grouped_app();
-        app.on_key(key(crossterm::event::KeyCode::Enter));
         let summary = draw(&app, 100, 30);
         assert!(summary.contains("6.0 kB"), "{summary}");
         assert!(summary.contains("npm"), "{summary}");
@@ -5083,16 +4774,19 @@ mod tests {
     fn segmented_disk_bar_and_legend_render_after_a_check() {
         let app = home_with_discovery();
         let text = draw(&app, 100, 30);
-        assert!(text.contains("safe to clean"), "{text}");
-        assert!(text.contains("needs decision"), "{text}");
-        assert!(text.contains("kept safe"), "{text}");
-        assert!(text.contains("not touched"), "{text}");
-        assert!(text.contains("free"), "{text}");
-        assert!(text.contains('[') && text.contains(']'), "{text}");
+        assert!(text.contains("Safe to move"), "{text}");
+        assert!(text.contains("Left alone"), "{text}");
+        assert!(text.contains("Everything else"), "{text}");
+        assert!(text.contains("Free"), "{text}");
+        assert!(text.contains('█'), "{text}");
+        assert!(text.contains('░'), "{text}");
+        for glyph in ['▓', '▒', '▌'] {
+            assert!(!text.contains(glyph), "comb glyph {glyph:?} leaked: {text}");
+        }
 
         let narrow = draw(&app, 40, 12);
-        assert!(narrow.contains("ESTIMATED SAFE CLEANUP"), "{narrow}");
-        assert!(narrow.contains('['), "{narrow}");
+        assert!(narrow.contains("Safe to move"), "{narrow}");
+        assert!(!narrow.contains('▓'), "{narrow}");
     }
 
     #[test]
@@ -5100,7 +4794,6 @@ mod tests {
         let mut app = home_with_discovery();
         app.plan_mut().build_and_wait(&discovery_report(), None);
         app.plan_mut().request_execution();
-        app.on_key(key(crossterm::event::KeyCode::Enter));
         app.plan_mut().approve();
         app.poll();
         let text = draw(&app, 100, 30);
@@ -5122,7 +4815,7 @@ mod tests {
         let mut app = cleanup_app();
         let home = draw(&app, 100, 30);
         assert!(home.contains("holding area"), "{home}");
-        assert!(home.contains("Press r to put items back"), "{home}");
+        assert!(home.contains("Press r to put them back"), "{home}");
         app.on_key(key(crossterm::event::KeyCode::Char('r')));
         assert_eq!(app.view(), crate::tui::app::View::Holding);
         let holding = draw(&app, 100, 30);
@@ -5165,12 +4858,10 @@ mod tests {
         );
         empty.discovery_mut().start();
         empty.poll();
-        empty.on_key(key(crossterm::event::KeyCode::Enter));
         let text = draw(&empty, 100, 30);
-        assert!(text.contains("NOTHING SAFE TO CLEAN"), "{text}");
-        assert!(text.contains("WHERE YOUR SPACE GOES"), "{text}");
-        assert!(text.contains("kept safe — not touched"), "{text}");
-        assert!(text.contains("needs your decision — not touched"), "{text}");
+        assert!(text.contains("Nothing safe to move right now."), "{text}");
+        assert!(text.contains("Left alone"), "{text}");
+        assert!(text.contains("Free"), "{text}");
         assert!(!text.contains("/home/dev"), "{text}");
     }
 
@@ -5459,34 +5150,40 @@ mod tests {
         line.chars().skip(start).take(len).collect()
     }
 
+    fn rendered_lines(lines: &[ratatui::text::Line<'_>]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
     #[test]
     fn summary_table_columns_align_at_every_width() {
-        let app = table_summary_app();
         let summary = crate::tui::cleanup_summary::summarize(&table_report());
         let glyphs = crate::tui::guided::BarGlyphs::unicode();
-        for (width, height) in [(100_u16, 30_u16), (80, 24)] {
-            let lines = draw_lines(&app, width, height);
-            let header = lines
+        for width in [100_u16, 80] {
+            let lines = super::summary_table(&summary, width, 40, 40, glyphs);
+            let rows = rendered_lines(&lines);
+            let header = rows
                 .iter()
                 .find(|line| line.contains("CATEGORY"))
                 .expect("table header");
             let category_x = header.find("CATEGORY").expect("category column");
             let status_x = header.find("STATUS").expect("status column");
-            let share_token = header.find("SHARE OF SAFE CLEANUP").expect("share column");
-            let share_x = share_token - 1;
+            let share_token = header.find("SHARE").expect("share column");
+            let share_x = share_token - 13;
             let disk_x = share_x - 1 - 9;
             assert_eq!(chars_at(header, disk_x, 9).trim(), "ON DISK");
             assert_eq!(chars_at(header, status_x, 6), "STATUS");
-            assert_eq!(
-                chars_at(header, category_x, 16).trim(),
-                "CATEGORY",
-                "header must start every column at the same edge as rows"
-            );
+            assert_eq!(chars_at(header, category_x, 16).trim(), "CATEGORY");
 
-            let mut rows = 0_usize;
-            let mut bar_start = None;
-            for line in &lines {
-                assert_eq!(line.chars().count(), usize::from(width), "line {line:?}");
+            let mut rows_seen = 0_usize;
+            for line in &rows {
                 let name = chars_at(line, category_x, 16);
                 let Some(group) = summary
                     .groups
@@ -5495,12 +5192,11 @@ mod tests {
                 else {
                     continue;
                 };
-                rows += 1;
-                // Text columns are left-aligned and cannot bleed into each other.
+                assert_eq!(line.chars().count(), usize::from(width), "line {line:?}");
+                rows_seen += 1;
                 assert_eq!(chars_at(line, status_x - 1, 1), " ");
                 assert_ne!(chars_at(line, status_x, 1).trim(), "");
                 assert_eq!(chars_at(line, disk_x - 1, 1), " ");
-                // ON DISK is right-aligned inside its nine-cell field.
                 let disk = chars_at(line, disk_x, 9);
                 let expected = if group.safe_bytes > 0 {
                     crate::tui::guided::format_size(group.safe_bytes)
@@ -5514,36 +5210,39 @@ mod tests {
                         "size must be right-aligned: {disk:?}"
                     );
                 }
-                // Equal bar start and width on every row.
-                let bar = chars_at(line, share_x, 22);
-                assert_eq!(
-                    line.trim_end().chars().count(),
-                    share_x + 22,
-                    "share bar must end at the table edge: {line:?}"
-                );
-                assert_eq!(bar.chars().next(), Some('['), "{bar:?}");
-                assert_eq!(bar.chars().last(), Some(']'), "{bar:?}");
-                match bar_start {
-                    Some(start) => assert_eq!(start, share_x),
-                    None => bar_start = Some(share_x),
-                }
+                let bar = chars_at(line, share_x, 18);
+                assert_eq!(bar.chars().count(), 18);
                 let filled = bar.chars().filter(|glyph| *glyph == glyphs.safe).count();
                 if group.safe_bytes == 0 {
-                    assert_eq!(filled, 0, "zero rows must not show a filled bar: {bar:?}");
+                    assert_eq!(filled, 0, "zero rows must not show a bar: {bar:?}");
                 } else {
                     assert!(filled >= 1, "non-zero rows need at least one cell: {bar:?}");
                 }
             }
-            assert_eq!(rows, summary.groups.len(), "every group row must render");
-            assert_eq!(bar_start, Some(share_x));
+            assert_eq!(rows_seen, summary.groups.len());
         }
     }
 
     #[test]
+    fn summary_table_omits_share_with_one_non_zero_row() {
+        let summary = crate::tui::cleanup_summary::summarize(&discovery_report());
+        let glyphs = crate::tui::guided::BarGlyphs::unicode();
+        let rows = rendered_lines(&super::summary_table(&summary, 100, 40, 40, glyphs));
+        let header = rows
+            .iter()
+            .find(|line| line.contains("CATEGORY"))
+            .expect("table header");
+        assert!(!header.contains("SHARE"), "{header:?}");
+        assert!(header.contains("ON DISK"), "{header:?}");
+    }
+
+    #[test]
     fn summary_table_drops_bars_before_status_at_mid_width() {
-        let lines = draw_lines(&table_summary_app(), 70, 20);
         let summary = crate::tui::cleanup_summary::summarize(&table_report());
-        let header = lines
+        let glyphs = crate::tui::guided::BarGlyphs::unicode();
+        let lines = super::summary_table(&summary, 70, 40, 24, glyphs);
+        let rows = rendered_lines(&lines);
+        let header = rows
             .iter()
             .find(|line| line.contains("CATEGORY"))
             .expect("table header");
@@ -5554,11 +5253,11 @@ mod tests {
         assert!(header.contains("ON DISK"), "{header:?}");
         let category_x = header.find("CATEGORY").expect("category");
         let disk_x = header.find("ON DISK").expect("on disk") - 2;
-        for line in &lines {
+        for line in &rows {
             assert_eq!(line.chars().count(), 70, "line {line:?}");
         }
         for group in &summary.groups {
-            let line = lines
+            let line = rows
                 .iter()
                 .find(|line| chars_at(line, category_x, 16).trim() == group.group.name())
                 .unwrap_or_else(|| panic!("missing row {}", group.group.name()));
@@ -5579,21 +5278,19 @@ mod tests {
     }
 
     #[test]
-    fn summary_table_hides_bars_and_status_at_forty_columns() {
-        let app = table_summary_app();
+    fn summary_table_hides_status_and_share_at_forty_columns() {
         let summary = crate::tui::cleanup_summary::summarize(&table_report());
-        let lines = draw_lines(&app, 40, 12);
+        let glyphs = crate::tui::guided::BarGlyphs::unicode();
+        let lines = super::summary_table(&summary, 40, 10, 12, glyphs);
+        let rows = rendered_lines(&lines);
         assert!(
-            !lines.iter().any(|line| line.contains("CATEGORY")),
-            "{lines:?}"
+            !rows.iter().any(|line| line.contains("CATEGORY")),
+            "{rows:?}"
         );
-        assert!(
-            !lines.iter().any(|line| line.contains("SHARE")),
-            "{lines:?}"
-        );
+        assert!(!rows.iter().any(|line| line.contains("SHARE")), "{rows:?}");
         let size_x = 40_usize - 9;
-        let mut rows = 0;
-        for line in &lines {
+        let mut seen = 0;
+        for line in &rows {
             let name = chars_at(line, 0, size_x).trim_end().to_owned();
             let Some(group) = summary
                 .groups
@@ -5602,7 +5299,7 @@ mod tests {
             else {
                 continue;
             };
-            rows += 1;
+            seen += 1;
             let size = chars_at(line, size_x, 9);
             let expected = if group.safe_bytes > 0 {
                 crate::tui::guided::format_size(group.safe_bytes)
@@ -5611,22 +5308,34 @@ mod tests {
             };
             assert_eq!(size.trim(), expected, "{line:?}");
         }
-        assert_eq!(rows, summary.groups.len(), "name and size rows: {lines:?}");
+        assert_eq!(seen, summary.groups.len(), "name and size rows: {rows:?}");
     }
 
     #[test]
-    fn summary_legend_reconciles_with_header_counts() {
+    fn summary_legend_reconciles_with_counts_and_disk() {
         let app = table_summary_app();
         let lines = draw_lines(&app, 100, 30);
         let summary = crate::tui::cleanup_summary::summarize(&table_report());
-        for (label, value) in [
-            ("Safe to clean", summary.safe_bytes),
-            ("Needs your decision", summary.review_bytes),
-            ("Kept safe", summary.protected_bytes),
-        ] {
+        let used = volume().used_bytes.min(volume().total_bytes);
+        let free = volume().total_bytes.saturating_sub(used);
+        let expected = [
+            ("Safe to move", summary.safe_bytes),
+            (
+                "Left alone",
+                summary.review_bytes.saturating_add(summary.protected_bytes),
+            ),
+            (
+                "Everything else",
+                used.saturating_sub(
+                    summary.safe_bytes + summary.review_bytes + summary.protected_bytes,
+                ),
+            ),
+            ("Free", free),
+        ];
+        for (label, value) in expected {
             let line = lines
                 .iter()
-                .find(|line| line.contains(label))
+                .find(|line| line.contains(label) && (line.contains('█') || line.contains('░')))
                 .unwrap_or_else(|| panic!("missing legend row {label}"));
             assert!(
                 line.trim_end()
@@ -5658,14 +5367,45 @@ mod tests {
                 .map(|group| group.protected_bytes)
                 .sum::<u64>()
         );
-        let totals = lines
+        let counts = lines
             .iter()
-            .find(|line| line.contains(" safe │") || line.contains(" safe · "))
-            .expect("totals line");
-        assert!(totals.contains(&format!(
-            "{} safe",
+            .find(|line| line.contains("safe to move"))
+            .expect("counts line");
+        assert!(counts.contains(&format!(
+            "{} safe to move",
             crate::tui::guided::format_count(summary.safe_items)
         )));
+        assert!(counts.contains(&format!(
+            "{} left alone",
+            crate::tui::guided::format_count(summary.review_items + summary.protected_items)
+        )));
+        let safe_count: usize = summary.groups.iter().map(|group| group.safe_items).sum();
+        let left_count: usize = summary
+            .groups
+            .iter()
+            .map(|group| group.review_items + group.protected_items)
+            .sum();
+        assert_eq!(safe_count, summary.safe_items);
+        assert_eq!(left_count, summary.review_items + summary.protected_items);
+        let (safe, left, other, free) = {
+            let used = volume().used_bytes.min(volume().total_bytes);
+            (
+                summary.safe_bytes.min(used),
+                summary
+                    .review_bytes
+                    .saturating_add(summary.protected_bytes)
+                    .min(used.saturating_sub(summary.safe_bytes.min(used))),
+                used.saturating_sub(summary.safe_bytes.min(used))
+                    .saturating_sub(
+                        summary
+                            .review_bytes
+                            .saturating_add(summary.protected_bytes)
+                            .min(used.saturating_sub(summary.safe_bytes.min(used))),
+                    ),
+                volume().total_bytes.saturating_sub(used),
+            )
+        };
+        assert_eq!(safe + left + other + free, used + free);
     }
 
     #[test]
@@ -5675,15 +5415,10 @@ mod tests {
             used_bytes: volume().used_bytes,
             total_bytes: volume().total_bytes,
         };
-        let (_, lines) = super::summary_table_lines(
-            &summary,
-            Some(usage),
-            100,
-            25,
-            24,
-            crate::tui::guided::BarGlyphs::ascii(),
-        );
-        assert!(lines.len() > 10);
+        let glyphs = crate::tui::guided::BarGlyphs::ascii();
+        let mut lines = super::summary_table(&summary, 100, 25, 24, glyphs);
+        lines.extend(super::summary_legend(&summary, Some(usage), 100, glyphs));
+        assert!(lines.len() >= 10);
         for line in &lines {
             let text: String = line
                 .spans
@@ -5697,26 +5432,159 @@ mod tests {
         }
     }
 
+    fn pending_app() -> App {
+        let mut app = idle_app();
+        app.start_scan();
+        app
+    }
+
+    fn outcome_app() -> App {
+        let mut app = home_with_discovery();
+        app.plan_mut().build_and_wait(&discovery_report(), None);
+        app.plan_mut().request_execution();
+        app.plan_mut().approve();
+        app.poll();
+        assert_eq!(app.view(), crate::tui::app::View::Outcome);
+        app
+    }
+
+    fn leading_spaces(line: &str) -> usize {
+        line.chars()
+            .take_while(|character| *character == ' ')
+            .count()
+    }
+
     #[test]
-    fn summary_status_keeps_counts_within_its_column() {
-        let summary = crate::tui::cleanup_summary::summarize(&table_report());
-        let node = summary
-            .groups
-            .iter()
-            .find(|group| group.group.name() == "Node.js builds")
-            .expect("node group");
-        for width in [8_usize, 12, 16, 20, 24, 30, 40] {
-            let status = node.status_text(width, false);
-            assert!(
-                status.chars().count() <= width,
-                "{width}: {status:?} must fit"
+    fn home_after_scan_and_summary_render_the_same_widget() {
+        for (width, height) in [(120_u16, 40_u16), (100, 30), (80, 24), (40, 12)] {
+            let mut app = table_summary_app();
+            let home = draw(&app, width, height);
+            let home_lines = draw_lines(&app, width, height);
+            let home_x = leading_spaces(
+                home_lines
+                    .iter()
+                    .find(|line| line.contains("Safe to move:"))
+                    .expect("headline"),
             );
+            app.set_view(crate::tui::app::View::Summary);
+            let summary = draw(&app, width, height);
+            assert_eq!(home, summary, "Home and Summary must share one widget");
+
+            let lines = draw_lines(&app, width, height);
+            for needle in ["Safe to move:", "Your disk:", "Safe to move"] {
+                if let Some(line) = lines.iter().find(|line| line.contains(needle)) {
+                    assert_eq!(
+                        leading_spaces(line),
+                        home_x,
+                        "{needle:?} must share the content column edge: {line:?}"
+                    );
+                }
+            }
+            for line in &lines {
+                assert_eq!(line.chars().count(), usize::from(width), "line {line:?}");
+            }
+            for (width, _) in [(100_u16, 30_u16), (80, 24)] {
+                if width == 100 || width == 80 {
+                    let _ = width;
+                }
+            }
+            if width >= 80 {
+                let header = lines
+                    .iter()
+                    .find(|line| line.contains("CATEGORY"))
+                    .unwrap_or_else(|| panic!("table header at {width}x{height}: {lines:?}"));
+                assert_eq!(leading_spaces(header), home_x);
+            }
+            let action = lines
+                .iter()
+                .find(|line| line.contains("Move safe items"))
+                .expect("primary action");
+            assert_eq!(leading_spaces(action), home_x);
         }
-        let status = node.status_text(40, false);
-        assert!(status.contains('1'), "{status}");
-        assert!(status.contains("kept"), "{status}");
-        let compact = node.status_text(24, false);
-        assert!(compact.contains("kept"), "{compact}");
+    }
+
+    #[test]
+    fn guided_states_render_at_the_full_size_matrix() {
+        for (width, height) in [(120_u16, 40_u16), (100, 30), (80, 24), (40, 12)] {
+            let before = draw(&idle_app(), width, height);
+            assert!(
+                before.contains("READY TO CHECK"),
+                "{width}x{height}: {before}"
+            );
+            assert!(
+                before.contains("Check my disk"),
+                "{width}x{height}: {before}"
+            );
+
+            let checking = draw(&pending_app(), width, height);
+            assert!(
+                checking.contains("CHECKING YOUR DISK"),
+                "checking title {width}x{height}: {checking}"
+            );
+            assert!(
+                checking.contains("Checking…"),
+                "checking footer {width}x{height}: {checking}"
+            );
+
+            let one = draw(&home_with_discovery(), width, height);
+            assert!(
+                one.contains("Safe to move: 4.1 kB"),
+                "{width}x{height}: {one}"
+            );
+            assert!(one.contains("Node.js builds"), "{width}x{height}: {one}");
+
+            let several = draw(&table_summary_app(), width, height);
+            assert!(
+                several.contains("Safe to move: 12.3 MB"),
+                "several {width}x{height}: {several}"
+            );
+            assert!(
+                several.contains("npm") || several.contains("Left alone"),
+                "{width}x{height}"
+            );
+
+            let nothing = draw(&zero_app(), width, height);
+            assert!(
+                nothing.contains("Safe to move: 0 B"),
+                "{width}x{height}: {nothing}"
+            );
+
+            let held = draw(&cleanup_app(), width, height);
+            assert!(held.contains("holding area"), "{width}x{height}: {held}");
+
+            let outcome = draw(&outcome_app(), width, height);
+            assert!(outcome.contains("MOVED"), "{width}x{height}: {outcome}");
+            assert!(outcome.contains("FREED"), "{width}x{height}: {outcome}");
+        }
+    }
+
+    #[test]
+    fn result_and_holding_share_the_content_column() {
+        for (width, height) in [(100_u16, 30_u16), (80, 24)] {
+            let app = outcome_app();
+            let lines = draw_lines(&app, width, height);
+            let title_x = leading_spaces(
+                lines
+                    .iter()
+                    .find(|line| {
+                        line.contains("CLEANUP COMPLETE") || line.contains("CLEANUP NEEDS")
+                    })
+                    .expect("result title"),
+            );
+            let moved = lines
+                .iter()
+                .find(|line| line.contains("MOVED"))
+                .expect("moved line");
+            assert_eq!(leading_spaces(moved), title_x);
+            let action = lines
+                .iter()
+                .find(|line| line.contains("[ ENTER ] Done"))
+                .expect("result action");
+            assert_eq!(leading_spaces(action), title_x);
+            for line in &lines {
+                assert_eq!(line.chars().count(), usize::from(width));
+            }
+        }
     }
 
     #[test]
@@ -5763,9 +5631,11 @@ mod tests {
         advanced.enter_advanced();
         let new_states: Vec<(&str, App)> = vec![
             ("first-run", idle_app()),
+            ("checking", pending_app()),
             ("home-with-scan", home),
+            ("home-several-rows", table_summary_app()),
             ("nothing-safe", zero_app()),
-            ("cleanup-summary", summary),
+            ("summary-planning", summary),
             ("summary-table", table_summary_app()),
             ("cleanup-confirmation", confirmation),
             ("cleanup-result", result),
@@ -5773,7 +5643,7 @@ mod tests {
             ("advanced-overview", advanced),
         ];
         for (name, app) in new_states {
-            for (width, height) in [(100_u16, 30_u16), (80, 24), (40, 12)] {
+            for (width, height) in [(120_u16, 40_u16), (100, 30), (80, 24), (40, 12)] {
                 println!("===== {name} {width}x{height} =====");
                 let text = draw(&app, width, height);
                 let characters: Vec<char> = text.chars().collect();

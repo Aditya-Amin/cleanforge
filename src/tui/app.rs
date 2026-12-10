@@ -32,6 +32,8 @@ pub struct ScanSession {
     pub cancellation: CancellationToken,
     /// Receives exactly one outcome.
     pub outcome: Receiver<ScanOutcome>,
+    /// Worker handle, joined when the run finishes.
+    pub handle: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Starts scans. The dashboard depends on this boundary so tests can drive
@@ -91,10 +93,11 @@ impl ScanService for ThreadedScanService {
             });
 
         match spawned {
-            Ok(_handle) => Ok(ScanSession {
+            Ok(handle) => Ok(ScanSession {
                 progress,
                 cancellation,
                 outcome,
+                handle: Some(handle),
             }),
             Err(error) => Err(format!("cannot start scan worker: {error}")),
         }
@@ -313,6 +316,11 @@ impl App {
     #[must_use]
     pub fn view(&self) -> View {
         self.view
+    }
+
+    #[cfg(test)]
+    pub fn set_view(&mut self, view: View) {
+        self.view = view;
     }
 
     /// Discovery state.
@@ -564,6 +572,14 @@ impl App {
         self.default_request.as_ref().map_err(String::as_str)
     }
 
+    fn join_session(&mut self) {
+        if let Some(session) = self.session.take()
+            && let Some(handle) = session.handle
+        {
+            let _ = handle.join();
+        }
+    }
+
     /// Start a scan if none is running.
     pub fn start_scan(&mut self) {
         self.notice = None;
@@ -632,7 +648,10 @@ impl App {
             }
             self.awaiting_confirmation = false;
         }
-        if self.view == View::Summary && !self.outcome_shown && !self.plan.status().is_running() {
+        if (self.view == View::Summary || (self.view == View::Overview && !self.advanced))
+            && !self.outcome_shown
+            && !self.plan.status().is_running()
+        {
             let finished = self.plan.report().is_some()
                 || (self.plan.plan().is_some() && self.plan.error().is_some());
             if finished {
@@ -648,6 +667,7 @@ impl App {
 
         match received {
             Some(Ok(Ok(report))) => {
+                self.join_session();
                 self.status = ScanStatus::Finished {
                     cancelled: report.summary.cancelled,
                 };
@@ -655,14 +675,14 @@ impl App {
                 if self.view == View::Overview {
                     self.view = View::Results;
                 }
-                self.session = None;
                 self.clamp_selection();
             }
             Some(Ok(Err(message))) => {
+                self.join_session();
                 self.status = ScanStatus::Failed { message };
-                self.session = None;
             }
-            Some(Err(TryRecvError::Empty | TryRecvError::Disconnected)) | None => {}
+            Some(Err(TryRecvError::Disconnected)) => self.join_session(),
+            Some(Err(TryRecvError::Empty)) | None => {}
         }
     }
 
@@ -676,9 +696,13 @@ impl App {
             // when idle) closes the dashboard.
             let active = match self.view {
                 _ if self.welcome => false,
-                View::Overview | View::Results => {
-                    self.status.is_running() && !self.cancel_requested
+                View::Overview => {
+                    (self.status.is_running() && !self.cancel_requested)
+                        || self.plan.is_confirming()
+                        || self.plan.is_executing()
+                        || self.discovery.status().is_running()
                 }
+                View::Results => self.status.is_running() && !self.cancel_requested,
                 View::Discovery => {
                     self.plan.is_executing()
                         || self.plan.is_confirming()
@@ -734,15 +758,44 @@ impl App {
             return;
         }
         if !self.advanced && self.view == View::Overview {
-            match key.code {
-                KeyCode::Enter => self.home_primary_action(),
-                KeyCode::Char('s') => self.start_scan(),
-                KeyCode::Char('d') => self.open_details(),
-                KeyCode::Char('r') => self.open_holding(),
-                KeyCode::Char('a') => self.enter_advanced(),
-                KeyCode::Char('c') => self.cancel_active(),
-                KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
-                _ => {}
+            if self.discovery.report().is_some() {
+                match key.code {
+                    KeyCode::Enter => {
+                        if self.plan.is_confirming() {
+                            self.notice = Some("Press y to confirm or n to cancel.".to_owned());
+                        } else if self.plan.plan().is_some() {
+                            self.plan.request_execution();
+                        } else {
+                            self.start_cleanup_plan();
+                        }
+                    }
+                    KeyCode::Char('y') => self.approve_pending(),
+                    KeyCode::Char('n') => self.decline_pending(),
+                    KeyCode::Char('s') => self.start_cleanup_scan(),
+                    KeyCode::Char('d') => self.open_details(),
+                    KeyCode::Char('r') => self.open_holding(),
+                    KeyCode::Char('a') => self.enter_advanced(),
+                    KeyCode::Char('c') => self.cancel_active(),
+                    KeyCode::Char('q') => {
+                        if self.plan.is_executing() {
+                            self.plan.cancel();
+                        } else {
+                            self.quit = true;
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Enter => self.home_primary_action(),
+                    KeyCode::Char('s') => self.start_cleanup_scan(),
+                    KeyCode::Char('d') => self.open_details(),
+                    KeyCode::Char('r') => self.open_holding(),
+                    KeyCode::Char('a') => self.enter_advanced(),
+                    KeyCode::Char('c') => self.cancel_active(),
+                    KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+                    _ => {}
+                }
             }
             return;
         }
@@ -887,6 +940,15 @@ impl App {
 
     fn cancel_active(&mut self) {
         match self.view {
+            View::Overview if self.discovery.report().is_some() => {
+                if self.plan.is_confirming() || self.plan.is_executing() {
+                    self.plan.cancel();
+                } else if self.discovery.status().is_running() {
+                    self.discovery.cancel();
+                } else {
+                    self.cancel_scan();
+                }
+            }
             View::Overview | View::Results => self.cancel_scan(),
             View::Discovery => {
                 if self.plan.is_executing() || self.plan.is_confirming() {
@@ -1107,6 +1169,7 @@ mod tests {
                 progress: Arc::clone(&self.progress),
                 cancellation,
                 outcome: receiver,
+                handle: None,
             })
         }
     }
@@ -1237,7 +1300,7 @@ mod tests {
     fn starting_a_scan_moves_to_running() {
         let fake = Arc::new(FakeService::new());
         let mut app = app_with(&fake);
-        app.on_key(key(KeyCode::Char('s')));
+        app.start_scan();
         assert!(app.status().is_running());
         assert_eq!(app.status().label(), "scanning");
         assert_eq!(fake.request_count(), 1);
@@ -1452,7 +1515,7 @@ mod tests {
         assert_eq!(app.view(), View::Overview);
         assert!(app.notice().is_some(), "scan prerequisite is explained");
 
-        app.on_key(key(KeyCode::Char('s')));
+        app.start_scan();
         fake.complete(report(false, &[("/a", 1)]));
         app.poll();
         app.on_key(key(KeyCode::Char('d')));

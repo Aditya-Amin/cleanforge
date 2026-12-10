@@ -466,7 +466,7 @@ pub(crate) fn render(
         width: area.width,
         height: visible,
     };
-    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), rect);
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Left), rect);
 }
 
 #[cfg(test)]

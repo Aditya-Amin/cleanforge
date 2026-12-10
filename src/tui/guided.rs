@@ -28,24 +28,42 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
-/// Natural phrase for review-required items.
+/// Guided vocabulary. Details keeps the technical split.
+pub const SAFE_TO_MOVE: &str = "Safe to move";
+pub const LEFT_ALONE: &str = "Left alone";
+pub const EVERYTHING_ELSE: &str = "Everything else";
+pub const FREE: &str = "Free";
+pub const MOVE_ACTION: &str = "Move safe items to the holding area";
+pub const HOLDING_NOTE: &str = "Moved items stay in the holding area.";
+
+/// One headline shared by Home and Summary.
 #[must_use]
-pub fn decision_phrase(count: usize) -> String {
-    if count == 1 {
-        "1 needs your decision".to_owned()
-    } else {
-        format!("{} need your decision", format_count(count))
+pub fn headline(safe_bytes: u64) -> String {
+    format!(
+        "{SAFE_TO_MOVE}: {} (estimate). {HOLDING_NOTE}",
+        format_size(safe_bytes)
+    )
+}
+
+/// Status for one category row after merging review and protected items.
+#[must_use]
+pub fn guided_status(safe_items: usize, left_items: usize) -> String {
+    match (safe_items > 0, left_items > 0) {
+        (true, true) => format!("{SAFE_TO_MOVE} + left alone"),
+        (true, false) => SAFE_TO_MOVE.to_owned(),
+        (false, true) => LEFT_ALONE.to_owned(),
+        (false, false) => "—".to_owned(),
     }
 }
 
-/// Compact phrase for narrow layouts.
+/// Counts line shared by Home and Summary.
 #[must_use]
-pub fn decision_compact(count: usize) -> String {
-    if count == 1 {
-        "1 needs decision".to_owned()
-    } else {
-        format!("{} need decision", format_count(count))
-    }
+pub fn counts_line(safe_items: usize, left_items: usize) -> String {
+    format!(
+        "{} safe to move · {} left alone",
+        format_count(safe_items),
+        format_count(left_items)
+    )
 }
 
 /// Format an integer count with thousands separators.
@@ -133,11 +151,11 @@ pub fn plain_restore_error(message: &str) -> &'static str {
 pub struct BarGlyphs {
     /// Filled block for safe data.
     pub safe: char,
-    /// Filled block for decision data.
+    /// Filled block for left-alone data.
     pub decision: char,
     /// Filled block for kept-safe data.
     pub kept: char,
-    /// Dim block for untouched data.
+    /// Filled block for everything else.
     pub untouched: char,
     /// Empty free-space block.
     pub free: char,
@@ -151,9 +169,9 @@ impl BarGlyphs {
     pub const fn unicode() -> Self {
         Self {
             safe: '█',
-            decision: '▓',
-            kept: '▌',
-            untouched: '▒',
+            decision: '█',
+            kept: '█',
+            untouched: '█',
             free: '░',
             empty: ' ',
         }
@@ -185,7 +203,7 @@ impl BarGlyphs {
 
 #[cfg(test)]
 mod tests {
-    use super::{BarGlyphs, format_count, format_size, friendly_location};
+    use super::{BarGlyphs, format_count, format_size, friendly_location, guided_status, headline};
     use std::path::Path;
 
     #[test]
@@ -251,11 +269,30 @@ mod tests {
     }
 
     #[test]
-    fn unicode_glyph_set_is_distinct() {
+    fn unicode_glyph_set_uses_solid_blocks() {
         let glyphs = BarGlyphs::unicode();
-        assert_ne!(glyphs.safe, glyphs.decision);
-        assert_ne!(glyphs.safe, glyphs.kept);
-        assert_ne!(glyphs.kept, glyphs.untouched);
-        assert_ne!(glyphs.untouched, glyphs.free);
+        assert_eq!(glyphs.safe, '█');
+        assert_eq!(glyphs.decision, glyphs.safe);
+        assert_eq!(glyphs.kept, glyphs.safe);
+        assert_eq!(glyphs.untouched, glyphs.safe);
+        assert_eq!(glyphs.free, '░');
+        assert_ne!(glyphs.free, glyphs.safe);
+    }
+
+    #[test]
+    fn guided_status_merges_left_alone_items() {
+        assert_eq!(guided_status(0, 3), "Left alone");
+        assert_eq!(guided_status(2, 0), "Safe to move");
+        assert_eq!(guided_status(2, 3), "Safe to move + left alone");
+        assert!(!guided_status(2, 3).contains("kept"));
+    }
+
+    #[test]
+    fn headline_uses_one_decimal_below_hundred() {
+        assert_eq!(
+            headline(12_300_000),
+            "Safe to move: 12.3 MB (estimate). Moved items stay in the holding area."
+        );
+        assert_eq!(format_size(137_000_000_000), "137 GB");
     }
 }

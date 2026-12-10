@@ -49,8 +49,8 @@ impl CleanupGroup {
             Self::Npm => "Downloaded npm packages. npm recreates them.",
             Self::Python => "pip downloads and Python caches; regenerated as needed.",
             Self::Node => "Dependencies and build output; rebuild to restore.",
-            Self::OpenCode => "OpenCode caches; app data and sessions are kept safe.",
-            Self::ClaudeCode => "Claude Code caches; app data stays kept safe.",
+            Self::OpenCode => "OpenCode caches; app data and sessions are left alone.",
+            Self::ClaudeCode => "Claude Code caches; app data is left alone.",
             Self::Temporary => "Temporary files and app caches; recreated as needed.",
             Self::Other => "Other supported cleanup items.",
         }
@@ -94,122 +94,6 @@ impl GroupSummary {
     pub fn is_empty(&self) -> bool {
         self.safe_items == 0 && self.review_items == 0 && self.protected_items == 0
     }
-
-    /// Short status phrase for the default view.
-    #[must_use]
-    pub fn status_label(&self) -> String {
-        if self.safe_items > 0 && self.review_items == 0 && self.protected_items == 0 {
-            "safe".to_owned()
-        } else if self.safe_items > 0 {
-            let mut parts = vec!["safe".to_owned()];
-            if self.review_items > 0 {
-                parts.push(crate::tui::guided::decision_phrase(self.review_items));
-            }
-            if self.protected_items > 0 {
-                parts.push(format!(
-                    "{} kept safe",
-                    crate::tui::guided::format_count(self.protected_items)
-                ));
-            }
-            parts.join(" · ")
-        } else if self.review_items > 0 {
-            crate::tui::guided::decision_phrase(self.review_items)
-        } else {
-            format!(
-                "{} kept safe",
-                crate::tui::guided::format_count(self.protected_items)
-            )
-        }
-    }
-
-    /// Status phrase that fits `width` cells without losing counts.
-    ///
-    /// Counts are preserved as long as possible: the `safe` label goes first,
-    /// then the decision count. The kept-safe count is never dropped before the
-    /// decision count, and no count is ever truncated through a column edge.
-    #[must_use]
-    pub fn status_text(&self, width: usize, ascii: bool) -> String {
-        let safe = self.safe_items > 0;
-        let decision = self.review_items > 0;
-        let kept = self.protected_items > 0;
-        let decision_count = crate::tui::guided::format_count(self.review_items);
-        let kept_count = crate::tui::guided::format_count(self.protected_items);
-        let decision_long = if self.review_items == 1 {
-            format!("{decision_count} needs your decision")
-        } else {
-            format!("{decision_count} need your decision")
-        };
-        let decision_short = if self.review_items == 1 {
-            format!("{decision_count} needs decision")
-        } else {
-            format!("{decision_count} need decision")
-        };
-        let kept_text = format!("{kept_count} kept");
-
-        let separator = if ascii { " | " } else { " · " };
-        let join = |parts: Vec<String>| parts.join(separator);
-        let mut variants = Vec::new();
-
-        let mut full = Vec::new();
-        if safe {
-            full.push("safe".to_owned());
-        }
-        if decision {
-            full.push(decision_long);
-        }
-        if kept {
-            full.push(format!("{kept_count} kept safe"));
-        }
-        variants.push(join(full));
-
-        if decision || kept {
-            let mut medium = Vec::new();
-            if safe {
-                medium.push("safe".to_owned());
-            }
-            if decision {
-                medium.push(decision_short.clone());
-            }
-            if kept {
-                medium.push(kept_text.clone());
-            }
-            variants.push(join(medium));
-
-            if safe {
-                let mut without_safe = Vec::new();
-                if decision {
-                    without_safe.push(decision_short);
-                }
-                if kept {
-                    without_safe.push(kept_text.clone());
-                }
-                variants.push(join(without_safe));
-            }
-        }
-
-        if decision && kept {
-            variants.push(kept_text);
-        }
-
-        if let Some(fits) = variants.iter().find(|text| text.chars().count() <= width) {
-            return fits.clone();
-        }
-        truncate_with_ellipsis(variants.last().map_or("", String::as_str), width, ascii)
-    }
-}
-
-fn truncate_with_ellipsis(text: &str, width: usize, ascii: bool) -> String {
-    if text.chars().count() <= width {
-        return text.to_owned();
-    }
-    let marker = if ascii { "..." } else { "…" };
-    let marker_len = marker.chars().count();
-    if width <= marker_len {
-        return marker.chars().take(width).collect();
-    }
-    let mut out: String = text.chars().take(width - marker_len).collect();
-    out.push_str(marker);
-    out
 }
 
 /// The user-facing cleanup summary.
@@ -384,7 +268,7 @@ pub fn summarize(report: &DiscoveryReport) -> CleanupSummary {
 
 #[cfg(test)]
 mod tests {
-    use super::{CleanupGroup, GroupSummary, summarize};
+    use super::{CleanupGroup, summarize};
     use crate::core::candidate::{
         Candidate, CandidateCategory, CandidateConfidence, CandidateDraft, CandidateRisk,
         CandidateSource, CleanupEligibility, Evidence, EvidenceKind,
@@ -596,47 +480,6 @@ mod tests {
         let summary = summarize(&report);
         assert_eq!(summary.safe_bytes, 100);
         assert_eq!(summary.safe_items, 1);
-    }
-
-    #[test]
-    fn status_text_fits_and_keeps_counts() {
-        let group = GroupSummary {
-            group: CleanupGroup::Node,
-            safe_bytes: 1,
-            review_bytes: 1,
-            protected_bytes: 1,
-            safe_items: 1,
-            review_items: 65,
-            protected_items: 328,
-        };
-        for width in 8..60 {
-            let text = group.status_text(width, false);
-            assert!(
-                text.chars().count() <= width,
-                "{width}: {text:?} must fit its column"
-            );
-        }
-        let text = group.status_text(40, false);
-        assert!(text.contains("65"), "{text}");
-        assert!(text.contains("328"), "{text}");
-        assert!(!text.contains('…'), "{text}");
-    }
-
-    #[test]
-    fn ascii_status_text_is_ascii() {
-        let group = GroupSummary {
-            group: CleanupGroup::Node,
-            safe_bytes: 1,
-            review_bytes: 1,
-            protected_bytes: 1,
-            safe_items: 1,
-            review_items: 7,
-            protected_items: 9,
-        };
-        for width in 8..60 {
-            let text = group.status_text(width, true);
-            assert!(text.is_ascii(), "{text:?}");
-        }
     }
 
     #[test]

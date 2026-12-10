@@ -28,6 +28,8 @@ pub struct DiscoverySession {
     pub cancellation: CancellationToken,
     /// Receives exactly one outcome.
     pub outcome: Receiver<DiscoveryOutcome>,
+    /// Worker handle, joined when the run finishes.
+    pub handle: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Starts discovery runs. The dashboard depends on this boundary for tests.
@@ -98,10 +100,11 @@ impl DiscoveryService for ThreadedDiscoveryService {
             });
 
         match spawned {
-            Ok(_handle) => Ok(DiscoverySession {
+            Ok(handle) => Ok(DiscoverySession {
                 progress,
                 cancellation,
                 outcome,
+                handle: Some(handle),
             }),
             Err(error) => Err(format!("cannot start discovery worker: {error}")),
         }
@@ -261,6 +264,14 @@ impl DiscoveryState {
         session.progress.mark_cancelled();
     }
 
+    fn join_session(&mut self) {
+        if let Some(session) = self.session.take()
+            && let Some(handle) = session.handle
+        {
+            let _ = handle.join();
+        }
+    }
+
     /// Collect a finished run without blocking.
     pub fn poll(&mut self) {
         let received = self
@@ -270,18 +281,19 @@ impl DiscoveryState {
 
         match received {
             Some(Ok(Ok(report))) => {
+                self.join_session();
                 self.status = ScanStatus::Finished {
                     cancelled: report.cancelled,
                 };
                 self.report = Some(report);
-                self.session = None;
                 self.clamp_selection();
             }
             Some(Ok(Err(message))) => {
+                self.join_session();
                 self.status = ScanStatus::Failed { message };
-                self.session = None;
             }
-            Some(Err(TryRecvError::Empty | TryRecvError::Disconnected)) | None => {}
+            Some(Err(TryRecvError::Disconnected)) => self.join_session(),
+            Some(Err(TryRecvError::Empty)) | None => {}
         }
     }
 
@@ -503,6 +515,7 @@ mod tests {
                 progress: Arc::clone(&self.progress),
                 cancellation,
                 outcome: receiver,
+                handle: None,
             })
         }
     }
