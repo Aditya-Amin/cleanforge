@@ -16,22 +16,44 @@ approval, and reported recovery is measured rather than estimated.
 > Windows runtime validation remains deferred. P7 (the optional OpenRouter
 > AI investigation harness) is implemented; P8 remains unstarted.
 
-## Install
+## Install (Linux x86_64)
 
-Prebuilt Linux x86_64 (GNU/glibc) binary:
+The recommended install path uses the prebuilt binary from the latest GitHub
+Release. It does not require Rust or Cargo.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Aditya-Amin/cleanforge/main/install.sh | sh
 ```
 
-The installer downloads the release binary, verifies it against the published
-`checksums.txt`, and installs it to `~/.local/bin` (override with
-`CLEANFORGE_BIN_DIR`). Pin a release with `CLEANFORGE_VERSION=v0.1.0`; the
-default is the latest release.
+The installer downloads the release binary, verifies its SHA-256 checksum, and
+installs it to `~/.local/bin/cleanforge`. It does not use root privileges or
+modify shell startup files. If `~/.local/bin` is not already on your
+`PATH`, add it using the instructions printed by the installer.
 
-The binary requires glibc, OpenSSL 3, zlib, zstd and the GCC runtime. There is
-no prebuilt ARM64 binary, and Windows remains compile-only (see
-[Platform status](#platform-status)); for those, build from source below.
+Pin a specific release with `CLEANFORGE_VERSION=v0.1.0` (default: latest) and
+choose another install directory with `CLEANFORGE_BIN_DIR=/path/to/bin`.
+
+Run:
+
+```bash
+cleanforge --version
+cleanforge
+```
+
+To uninstall the binary, run `rm ~/.local/bin/cleanforge`. This does not remove
+CleanForge's application data, configuration, history, or quarantine.
+
+**Current prebuilt target:** Linux x86_64 (GNU/glibc). ARM64 and Windows
+installers are not published yet.
+
+The binary is dynamically linked. The tested build requires glibc, OpenSSL 3
+(`libssl.so.3` / `libcrypto.so.3`), zlib (`libz.so.1`), zstd
+(`libzstd.so.1`) and the GCC runtime (`libgcc_s.so.1`). These libraries
+must be available on the target system. Compatibility has not been verified
+on every Linux distribution.
+
+The installer requires `curl`, `sha256sum`, and a standard POSIX shell.
+A GitHub Release must exist before the installer can download a binary.
 
 ## Build
 
@@ -1339,5 +1361,7 @@ runtime behaviour must not be treated as verified until that job has run.
 
 ## Licence
 
-Dual-licensed under Apache-2.0 OR MIT, at your option. See `LICENSE-APACHE`
-and `LICENSE-MIT`.
+CleanForge is dual-licensed under your choice of either the Apache License,
+Version 2.0 or the MIT License. You may choose either licence when using,
+modifying or distributing the project. See [LICENSE-APACHE](LICENSE-APACHE)
+and [LICENSE-MIT](LICENSE-MIT).

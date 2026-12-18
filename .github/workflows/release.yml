@@ -1,0 +1,68 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 release
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Validate version tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          crate_version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
+          expected_tag="v${crate_version}"
+          if [[ "$GITHUB_REF_NAME" != "$expected_tag" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo package version $expected_tag" >&2
+            exit 1
+          fi
+
+      - name: Format, lint, and test
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo test --locked --all-targets --all-features
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked
+          mkdir -p dist
+          install -m 0755 target/release/cleanforge dist/cleanforge-linux-x86_64
+          size="$(stat -c%s dist/cleanforge-linux-x86_64)"
+          echo "Linux x86_64 binary: $size bytes"
+          test "$size" -le 10485760
+          ldd dist/cleanforge-linux-x86_64
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: sha256sum cleanforge-linux-x86_64 > checksums.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/cleanforge-linux-x86_64
+            dist/checksums.txt
