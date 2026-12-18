@@ -43,6 +43,12 @@ CleanForge's application data, configuration, history, or quarantine.
 **Current prebuilt target:** Linux x86_64 (GNU/glibc). ARM64 and Windows
 installers are not published yet.
 
+The binary is dynamically linked. The tested build requires glibc, OpenSSL 3
+(`libssl.so.3` / `libcrypto.so.3`), zlib (`libz.so.1`), zstd
+(`libzstd.so.1`) and the GCC runtime (`libgcc_s.so.1`). These libraries
+must be available on the target system. Compatibility has not been verified
+on every Linux distribution.
+
 The installer requires `curl`, `sha256sum`, and a standard POSIX shell.
 A GitHub Release must exist before the installer can download a binary.
 
