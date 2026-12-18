@@ -16,6 +16,36 @@ approval, and reported recovery is measured rather than estimated.
 > Windows runtime validation remains deferred. P7 (the optional OpenRouter
 > AI investigation harness) is implemented; P8 remains unstarted.
 
+## Install (Linux x86_64)
+
+The recommended install path uses the prebuilt binary from the latest GitHub
+Release. It does not require Rust or Cargo.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Aditya-Amin/cleanforge/main/install.sh | sh
+```
+
+The installer downloads the release binary, verifies its SHA-256 checksum, and
+installs it to `~/.local/bin/cleanforge`. It does not use root privileges or
+modify shell startup files. If `~/.local/bin` is not already on your
+`PATH`, add it using the instructions printed by the installer.
+
+Run:
+
+```bash
+cleanforge --version
+cleanforge
+```
+
+To uninstall the binary, run `rm ~/.local/bin/cleanforge`. This does not remove
+CleanForge's application data, configuration, history, or quarantine.
+
+**Current prebuilt target:** Linux x86_64 (GNU/glibc). ARM64 and Windows
+installers are not published yet.
+
+The installer requires `curl`, `sha256sum`, and a standard POSIX shell.
+A GitHub Release must exist before the installer can download a binary.
+
 ## Build
 
 Requires Rust 1.99.0 (pinned in `rust-toolchain.toml`).
