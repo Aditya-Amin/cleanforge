@@ -16,6 +16,12 @@ approval, and reported recovery is measured rather than estimated.
 > Windows runtime validation remains deferred. P7 (the optional OpenRouter
 > AI investigation harness) is implemented; P8 remains unstarted.
 
+## Terminal Interface
+
+![CleanForge terminal interface](docs/screenshots/cleanforge-welcome.png)
+
+CleanForge starts with a guided terminal interface showing disk usage and explaining its quarantine-first cleanup approach.
+
 ## Install (Linux x86_64)
 
 The recommended install path uses the prebuilt binary from the latest GitHub
