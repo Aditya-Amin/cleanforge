@@ -16,6 +16,23 @@ approval, and reported recovery is measured rather than estimated.
 > Windows runtime validation remains deferred. P7 (the optional OpenRouter
 > AI investigation harness) is implemented; P8 remains unstarted.
 
+## Install
+
+Prebuilt Linux x86_64 (GNU/glibc) binary:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Aditya-Amin/cleanforge/main/install.sh | sh
+```
+
+The installer downloads the release binary, verifies it against the published
+`checksums.txt`, and installs it to `~/.local/bin` (override with
+`CLEANFORGE_BIN_DIR`). Pin a release with `CLEANFORGE_VERSION=v0.1.0`; the
+default is the latest release.
+
+The binary requires glibc, OpenSSL 3, zlib, zstd and the GCC runtime. There is
+no prebuilt ARM64 binary, and Windows remains compile-only (see
+[Platform status](#platform-status)); for those, build from source below.
+
 ## Build
 
 Requires Rust 1.99.0 (pinned in `rust-toolchain.toml`).
@@ -1322,6 +1339,5 @@ runtime behaviour must not be treated as verified until that job has run.
 
 ## Licence
 
-Not finalised. `Cargo.toml` currently carries the conventional `Apache-2.0 OR
-MIT` placeholder; `LICENSE` files are added with release engineering once the
-choice is confirmed.
+Dual-licensed under Apache-2.0 OR MIT, at your option. See `LICENSE-APACHE`
+and `LICENSE-MIT`.
