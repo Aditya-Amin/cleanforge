@@ -1352,6 +1352,7 @@ runtime behaviour must not be treated as verified until that job has run.
 
 ## Licence
 
-Not finalised. `Cargo.toml` currently carries the conventional `Apache-2.0 OR
-MIT` placeholder; `LICENSE` files are added with release engineering once the
-choice is confirmed.
+CleanForge is dual-licensed under your choice of either the Apache License,
+Version 2.0 or the MIT License. You may choose either licence when using,
+modifying or distributing the project. See [LICENSE-APACHE](LICENSE-APACHE)
+and [LICENSE-MIT](LICENSE-MIT).
