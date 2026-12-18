@@ -145,6 +145,26 @@ pub struct OperationRecord {
     /// unambiguous without it.
     #[serde(default)]
     pub recovery_from: Option<OperationState>,
+    /// Whether permanent removal had started for this record before it
+    /// entered `recovery_required`.
+    ///
+    /// `#[serde(default)]` keeps older records loadable. When true, the
+    /// payload may be partially deleted; recovery must not restore it.
+    #[serde(default)]
+    pub purge_started: bool,
+    /// Kernel mount identity recorded when the payload was marked held
+    /// (Linux `statx` mount id when supported). `None` on historical records
+    /// or platforms without a verified mount id; absent values are not
+    /// guessed and simply skip this extra check.
+    #[serde(default)]
+    pub mount_id: Option<u64>,
+    /// File birth time seconds recorded at quarantine time when the
+    /// filesystem reports a trustworthy `STATX_BTIME`; `None` otherwise.
+    #[serde(default)]
+    pub birth_time_secs: Option<i64>,
+    /// File birth time nanoseconds paired with `birth_time_secs`.
+    #[serde(default)]
+    pub birth_time_nanos: Option<i64>,
 }
 
 impl OperationRecord {
@@ -458,6 +478,10 @@ mod tests {
             state,
             message: None,
             recovery_from: None,
+            purge_started: false,
+            mount_id: None,
+            birth_time_secs: None,
+            birth_time_nanos: None,
         }
     }
 
@@ -533,6 +557,33 @@ mod tests {
                 .any(|operation| operation.operation_id == "op-protected"),
             "a payload-owning failed record must survive pruning"
         );
+    }
+
+    #[test]
+    fn historical_records_without_mount_or_birth_metadata_load_as_none() {
+        let (_dir, layout) = layout();
+        let mut manifest = Manifest::default();
+        let mut old = record("op-old", "/home/dev/.npm", OperationState::Quarantined);
+        old.payload_path = layout.payload_path("op-old");
+        manifest.operations.push(old);
+        let mut value = serde_json::to_value(&manifest).expect("encode");
+        let operation = value["operations"][0]
+            .as_object_mut()
+            .expect("operation object");
+        operation.remove("mount_id");
+        operation.remove("birth_time_secs");
+        operation.remove("birth_time_nanos");
+        std::fs::create_dir_all(layout.manifest_path.parent().expect("parent")).expect("dirs");
+        std::fs::write(
+            &layout.manifest_path,
+            serde_json::to_vec(&value).expect("encode"),
+        )
+        .expect("write");
+        let loaded = Manifest::load(&layout).expect("old record loads");
+        let record = loaded.find("op-old").expect("record");
+        assert_eq!(record.mount_id, None);
+        assert_eq!(record.birth_time_secs, None);
+        assert_eq!(record.birth_time_nanos, None);
     }
 
     #[test]

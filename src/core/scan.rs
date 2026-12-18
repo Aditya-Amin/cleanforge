@@ -306,6 +306,11 @@ pub struct ScanSummary {
     pub errors: u64,
     /// Symlinks skipped without following.
     pub symlinks_skipped: u64,
+    /// Symlinks whose target is absolute or escapes the scanned root.
+    ///
+    /// These are never followed and never observed, so a candidate
+    /// containing one cannot be verified as self-contained.
+    pub symlinks_escaping: u64,
     /// Sockets, FIFOs and device nodes skipped.
     pub special_skipped: u64,
     /// Directories not entered because they live on another filesystem.
@@ -354,6 +359,7 @@ impl ScanSummary {
             hardlink_tracking_truncated: false,
             errors: 0,
             symlinks_skipped: 0,
+            symlinks_escaping: 0,
             special_skipped: 0,
             mount_boundaries_skipped: 0,
             depth_limited: 0,

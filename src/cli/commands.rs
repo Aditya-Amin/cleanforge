@@ -26,7 +26,7 @@ Typical workflow:\n\
   cleanforge quarantine list      inspect quarantine state\n\
   cleanforge execute <PLAN_ID>    quarantine an approved plan\n\
   cleanforge restore <OP_ID>      move a payload back\n\
-  cleanforge recover              reconcile interrupted work\n\n\
+  cleanforge recover              inspect interrupted work (read-only)\n\n\
 Quarantine is not deletion. Quarantined bytes still occupy disk and remain \n\
 restorable; CleanForge never claims them as recovered space.",
     disable_help_subcommand = true,
@@ -67,12 +67,23 @@ pub enum Command {
     Restore(RestoreArgs),
     /// List and inspect quarantined operations and their state.
     Quarantine(QuarantineArgs),
-    /// Reconcile interrupted operations. Payloads are never restored automatically.
-    Recover,
+    /// Inspect interrupted operations read-only; explicit approval requires a snapshot.
+    Recover(RecoverArgs),
     /// Show cleanup history.
     History,
     /// Inspect or maintain the verified `OpenCode` SQLite database.
     Sqlite(SqliteArgs),
+}
+
+/// Options for explicit snapshot-bound recovery reconciliation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct RecoverArgs {
+    /// Operation id to reconcile after explicit approval.
+    #[arg(long, value_name = "OPERATION_ID", requires = "snapshot")]
+    pub approve: Option<String>,
+    /// Exact snapshot fingerprint printed by `cleanforge recover`.
+    #[arg(long, value_name = "FINGERPRINT", requires = "approve")]
+    pub snapshot: Option<String>,
 }
 
 /// SQLite maintenance subcommands.
@@ -235,6 +246,58 @@ pub enum QuarantineCommand {
         /// Operation id.
         operation_id: String,
     },
+    /// Read-only audit of payload directories against the manifest.
+    Audit,
+    /// List durable operation reservations (read-only).
+    Reservations,
+    /// Inspect one durable operation reservation (read-only).
+    Reservation {
+        /// Reservation id.
+        reservation_id: String,
+    },
+    /// Explicitly release a pending reservation owned by this session.
+    ReleaseReservation {
+        /// Reservation id.
+        reservation_id: String,
+        /// Explicit release reason for audit history.
+        #[arg(long, default_value = "owner cancelled pending approval")]
+        reason: String,
+    },
+    /// Explicitly mark an inspected reservation for recovery review.
+    RequestReservationRecovery {
+        /// Reservation id.
+        reservation_id: String,
+        /// Exact reservation snapshot fingerprint.
+        #[arg(long, value_name = "FINGERPRINT")]
+        snapshot: String,
+        /// Explicit reason for recovery review.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Explicitly resolve a recovery-required reservation after review.
+    ResolveReservationRecovery {
+        /// Reservation id.
+        reservation_id: String,
+        /// Exact reservation snapshot fingerprint.
+        #[arg(long, value_name = "FINGERPRINT")]
+        snapshot: String,
+        /// Explicit recovery resolution reason.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Read-only reservation retention compaction preview.
+    ReservationRetention,
+    /// Read-only metadata ownership and permission diagnostic.
+    Permissions,
+    /// Explicitly archive terminal reservations after preview approval.
+    CompactReservations {
+        /// Exact authorization fingerprint from the read-only retention preview.
+        #[arg(long, value_name = "FINGERPRINT")]
+        approve: String,
+        /// Explicit operator reason recorded in archive and audit evidence.
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 /// Options for `quarantine`.
@@ -257,7 +320,7 @@ impl Command {
             Self::Execute(_) => "execute",
             Self::Restore(_) => "restore",
             Self::Quarantine(_) => "quarantine",
-            Self::Recover => "recover",
+            Self::Recover(_) => "recover",
             Self::History => "history",
             Self::Sqlite(_) => "sqlite",
         }
@@ -519,6 +582,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn parses_quarantine_subcommands() {
         let cli = Cli::try_parse_from(["cleanforge", "quarantine", "list"]).expect("should parse");
         assert!(matches!(
@@ -536,6 +600,137 @@ mod tests {
             })) => assert_eq!(operation_id, "op-1"),
             other => panic!("unexpected command: {other:?}"),
         }
+
+        assert!(matches!(
+            Cli::try_parse_from(["cleanforge", "quarantine", "reservations"])
+                .expect("parse")
+                .command,
+            Some(Command::Quarantine(super::QuarantineArgs {
+                command: super::QuarantineCommand::Reservations
+            }))
+        ));
+        match Cli::try_parse_from(["cleanforge", "quarantine", "reservation", "res-1"])
+            .expect("parse")
+            .command
+        {
+            Some(Command::Quarantine(super::QuarantineArgs {
+                command: super::QuarantineCommand::Reservation { reservation_id },
+            })) => assert_eq!(reservation_id, "res-1"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match Cli::try_parse_from([
+            "cleanforge",
+            "quarantine",
+            "release-reservation",
+            "res-1",
+            "--reason",
+            "owner cancelled",
+        ])
+        .expect("parse")
+        .command
+        {
+            Some(Command::Quarantine(super::QuarantineArgs {
+                command:
+                    super::QuarantineCommand::ReleaseReservation {
+                        reservation_id,
+                        reason,
+                    },
+            })) => {
+                assert_eq!(reservation_id, "res-1");
+                assert_eq!(reason, "owner cancelled");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match Cli::try_parse_from([
+            "cleanforge",
+            "quarantine",
+            "request-reservation-recovery",
+            "res-1",
+            "--snapshot",
+            "fp",
+            "--reason",
+            "inspect crash",
+        ])
+        .expect("parse")
+        .command
+        {
+            Some(Command::Quarantine(super::QuarantineArgs {
+                command:
+                    super::QuarantineCommand::RequestReservationRecovery {
+                        reservation_id,
+                        snapshot,
+                        reason,
+                    },
+            })) => {
+                assert_eq!(reservation_id, "res-1");
+                assert_eq!(snapshot, "fp");
+                assert_eq!(reason, "inspect crash");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match Cli::try_parse_from([
+            "cleanforge",
+            "quarantine",
+            "resolve-reservation-recovery",
+            "res-1",
+            "--snapshot",
+            "fp",
+            "--reason",
+            "reviewed",
+        ])
+        .expect("parse")
+        .command
+        {
+            Some(Command::Quarantine(super::QuarantineArgs {
+                command:
+                    super::QuarantineCommand::ResolveReservationRecovery {
+                        reservation_id,
+                        snapshot,
+                        reason,
+                    },
+            })) => {
+                assert_eq!(reservation_id, "res-1");
+                assert_eq!(snapshot, "fp");
+                assert_eq!(reason, "reviewed");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["cleanforge", "quarantine", "reservation-retention"])
+                .expect("parse")
+                .command,
+            Some(Command::Quarantine(super::QuarantineArgs {
+                command: super::QuarantineCommand::ReservationRetention
+            }))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["cleanforge", "quarantine", "permissions"])
+                .expect("parse")
+                .command,
+            Some(Command::Quarantine(super::QuarantineArgs {
+                command: super::QuarantineCommand::Permissions
+            }))
+        ));
+        match Cli::try_parse_from([
+            "cleanforge",
+            "quarantine",
+            "compact-reservations",
+            "--approve",
+            "fingerprint",
+            "--reason",
+            "operator archived terminal evidence",
+        ])
+        .expect("parse")
+        .command
+        {
+            Some(Command::Quarantine(super::QuarantineArgs {
+                command: super::QuarantineCommand::CompactReservations { approve, reason },
+            })) => {
+                assert_eq!(approve, "fingerprint");
+                assert_eq!(reason, "operator archived terminal evidence");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]
@@ -544,7 +739,26 @@ mod tests {
             Cli::try_parse_from(["cleanforge", "recover"])
                 .expect("parse")
                 .command,
-            Some(Command::Recover)
+            Some(Command::Recover(super::RecoverArgs {
+                approve: None,
+                snapshot: None
+            }))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "cleanforge",
+                "recover",
+                "--approve",
+                "op-1",
+                "--snapshot",
+                "abc"
+            ])
+            .expect("parse")
+            .command,
+            Some(Command::Recover(super::RecoverArgs {
+                approve: Some(_),
+                snapshot: Some(_)
+            }))
         ));
         assert!(matches!(
             Cli::try_parse_from(["cleanforge", "history"])
@@ -556,7 +770,10 @@ mod tests {
 
     #[test]
     fn plan_labels_are_stable() {
-        assert_eq!(Command::Recover.label(), "recover");
+        assert_eq!(
+            Command::Recover(super::RecoverArgs::default()).label(),
+            "recover"
+        );
         assert_eq!(Command::History.label(), "history");
     }
 

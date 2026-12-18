@@ -254,6 +254,29 @@ mod tests {
 ";
 
     #[test]
+    fn available_bytes_is_the_current_user_available_space() {
+        // B7: every preflight must use f_bavail (what df shows as Avail),
+        // never f_bfree (which includes blocks reserved for root and can
+        // overstate what a non-root cleanup may use).
+        let path = std::path::Path::new("/");
+        let Ok(available) = super::available_bytes(path) else {
+            return; // statvfs unavailable for this environment
+        };
+        let (total, free, avail) = super::capacity(path).expect("capacity");
+        // Other processes (including this test run) write while we probe,
+        // so the two statvfs snapshots cannot be bit-identical. They must
+        // agree within churn and both must respect f_bfree.
+        let delta = available.abs_diff(avail);
+        assert!(
+            delta <= 512 * 1024 * 1024,
+            "available_bytes ({available}) must track statvfs f_bavail ({avail})"
+        );
+        assert!(avail <= free, "f_bavail never exceeds f_bfree");
+        assert!(available <= free, "available space is never f_bfree");
+        assert!(avail <= total);
+    }
+
+    #[test]
     fn parses_mount_records() {
         let records = parse_mountinfo(SAMPLE);
         assert_eq!(records.len(), 5);

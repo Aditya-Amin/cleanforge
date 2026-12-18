@@ -444,6 +444,115 @@ fn recover_exits_nonzero_when_manual_inspection_remains() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn recover_explicit_approval_is_read_only_until_snapshot_matches() {
+    let sandbox = Sandbox::new();
+    let home = home(&sandbox);
+    fixture(&home);
+    let payload = sandbox
+        .data_root()
+        .join("quarantine/payloads/op-absent/item");
+    std::fs::create_dir_all(sandbox.data_root().join("quarantine/payloads/op-absent"))
+        .expect("empty operation dir");
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "operations": [{
+            "operation_id": "op-absent",
+            "candidate_id": "cf-absent",
+            "plan_id": null,
+            "plan_root": home.to_str().expect("utf-8"),
+            "original_path": home.join("missing/cache"),
+            "payload_path": payload,
+            "device": 1,
+            "inode": 2,
+            "source_kind": "directory",
+            "expected_bytes": 1,
+            "actual_bytes": null,
+            "actual_files": null,
+            "actual_directories": null,
+            "created_at_unix_ms": 1,
+            "updated_at_unix_ms": 1,
+            "state": "recovery_required",
+            "message": "permanent removal in progress",
+            "recovery_from": "quarantined",
+            "purge_started": true
+        }]
+    });
+    let manifest_text = serde_json::to_string_pretty(&manifest).expect("encode");
+    sandbox.write_metadata("quarantine/manifest.json", &manifest_text);
+
+    let (output, document) = run_json(&sandbox, &["recover", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(document["data"]["changed"], false);
+    let entry = &document["data"]["unresolved"][0];
+    assert_eq!(entry["operation_id"], "op-absent");
+    assert_eq!(entry["explicit_reconciliation_available"], true);
+    assert_eq!(entry["potentially_recoverable"], false);
+    let fingerprint = entry["snapshot_fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_owned();
+    assert!(
+        sandbox
+            .data_root()
+            .join("quarantine/manifest.json")
+            .exists()
+    );
+    let after_inspection =
+        std::fs::read_to_string(sandbox.data_root().join("quarantine/manifest.json"))
+            .expect("manifest");
+    assert_eq!(after_inspection, manifest_text, "inspection is read-only");
+
+    let wrong = command(
+        &sandbox,
+        &[
+            "recover",
+            "--approve",
+            "op-absent",
+            "--snapshot",
+            "wrong",
+            "--json",
+        ],
+    );
+    assert_eq!(wrong.status.code(), Some(1));
+    let wrong_text = String::from_utf8_lossy(&wrong.stdout);
+    assert!(wrong_text.contains("approval snapshot"), "{wrong_text}");
+    assert_eq!(
+        std::fs::read_to_string(sandbox.data_root().join("quarantine/manifest.json"),)
+            .expect("manifest"),
+        manifest_text,
+        "wrong approval changes nothing"
+    );
+
+    let (approved, approved_doc) = run_json(
+        &sandbox,
+        &[
+            "recover",
+            "--approve",
+            "op-absent",
+            "--snapshot",
+            &fingerprint,
+            "--json",
+        ],
+    );
+    assert!(approved.status.success(), "{}", stderr(&approved));
+    assert_eq!(approved_doc["data"]["changed"], true);
+    assert_eq!(approved_doc["data"]["purged"][0], "op-absent");
+    let final_manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(sandbox.data_root().join("quarantine/manifest.json"))
+            .expect("manifest"),
+    )
+    .expect("json");
+    assert_eq!(
+        final_manifest["operations"]
+            .as_array()
+            .expect("operations")
+            .len(),
+        0
+    );
+}
+
+#[test]
 fn recover_is_clean_after_a_successful_run() {
     let sandbox = Sandbox::new();
     fixture(&home(&sandbox));

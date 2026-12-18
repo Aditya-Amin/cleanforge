@@ -87,6 +87,42 @@ pub fn home_dir_with(env: EnvLookup<'_>) -> Result<PathBuf, PlatformError> {
     }
 }
 
+/// Resolve the OS installation drive root from `SystemDrive`.
+///
+/// The value must be a single drive letter with a colon (for example
+/// `C:`); anything else is rejected rather than guessed. The result is
+/// the drive root (`C:\`) used as the outer discovery boundary on
+/// Windows — a boundary, never permission to touch system content.
+///
+/// # Errors
+///
+/// Returns [`PlatformError`] when `SystemDrive` is unset or malformed.
+pub fn system_drive() -> Result<PathBuf, PlatformError> {
+    system_drive_with(&|key| std::env::var_os(key))
+}
+
+/// Resolve the OS installation drive root using a supplied environment.
+///
+/// # Errors
+///
+/// Same as [`system_drive`].
+pub fn system_drive_with(env: EnvLookup<'_>) -> Result<PathBuf, PlatformError> {
+    let raw = env("SystemDrive")
+        .filter(|value| !value.is_empty())
+        .ok_or(PlatformError::MissingEnv("SystemDrive"))?;
+    let text = raw.to_string_lossy();
+    let mut chars = text.chars();
+    let valid = matches!(chars.next(), Some(letter) if letter.is_ascii_alphabetic())
+        && chars.next() == Some(':')
+        && chars.next().is_none();
+    if !valid {
+        return Err(PlatformError::NotAbsolute(PathBuf::from(raw)));
+    }
+    let mut root = PathBuf::from(text.as_ref());
+    root.push("");
+    Ok(root)
+}
+
 /// Resolve the per-user cache root, `%LOCALAPPDATA%`.
 ///
 /// # Errors
@@ -233,6 +269,17 @@ mod tests {
             super::home_dir_with(&lookup),
             Err(crate::platform::PlatformError::MissingEnv("USERPROFILE"))
         ));
+    }
+
+    #[test]
+    fn system_drive_resolves_drive_letter_only() {
+        let resolved = super::system_drive_with(&env(&[("SystemDrive", "C:")]))
+            .expect("resolution should succeed");
+        assert_eq!(resolved, Path::new(r"C:\"));
+        assert!(super::system_drive_with(&env(&[])).is_err());
+        assert!(super::system_drive_with(&env(&[("SystemDrive", r"\\share\os")])).is_err());
+        assert!(super::system_drive_with(&env(&[("SystemDrive", "1:")])).is_err());
+        assert!(super::system_drive_with(&env(&[("SystemDrive", "CC:")])).is_err());
     }
 
     #[test]

@@ -10,7 +10,10 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::core::candidate::{Candidate, CandidateCategory, CleanupEligibility};
+use crate::core::candidate::{
+    Candidate, CandidateCategory, CandidateConfidence, CandidateDraft, CandidateRisk,
+    CleanupEligibility, Evidence, EvidenceKind,
+};
 use crate::core::scan::{CancellationToken, ProgressSink};
 use crate::discovery::verify;
 use crate::plan::fingerprint::measure_directory;
@@ -62,6 +65,13 @@ pub enum ExclusionReason {
     /// An adapter's complete eligibility audit no longer matches the
     /// filesystem state captured by the planner.
     EligibilityAuditChanged(String),
+    /// The target is on another filesystem than the quarantine storage;
+    /// quarantine moves are same-filesystem renames and never copy.
+    DifferentFilesystem,
+    /// The tree changed between two consecutive measurements: it is
+    /// actively being written, so the executor could not validate it and
+    /// promising its size would be misleading.
+    Volatile,
 }
 
 impl ExclusionReason {
@@ -84,6 +94,8 @@ impl ExclusionReason {
             Self::UnsupportedPlatform => "unsupported_platform",
             Self::IncompleteEvidence(_) => "incomplete_evidence",
             Self::EligibilityAuditChanged(_) => "eligibility_audit_changed",
+            Self::DifferentFilesystem => "different_filesystem",
+            Self::Volatile => "volatile",
         }
     }
 
@@ -110,6 +122,14 @@ impl ExclusionReason {
             | Self::InvalidPath(detail)
             | Self::IncompleteEvidence(detail)
             | Self::EligibilityAuditChanged(detail) => detail.clone(),
+            Self::DifferentFilesystem => {
+                "target is on another filesystem than the safety storage; \
+                 items are moved, never copied across filesystems"
+                    .to_owned()
+            }
+            Self::Volatile => "the folder is still changing while it is measured; close the \
+                 application using it, then scan again"
+                .to_owned(),
             Self::TooMany => "plan candidate limit reached".to_owned(),
             Self::UnsupportedPlatform => {
                 "cleanup planning is not supported on this platform".to_owned()
@@ -138,6 +158,9 @@ pub struct PlanBuild {
     pub excluded: Vec<ExcludedCandidate>,
     /// Selected ids that do not exist in the discovery result.
     pub unknown: Vec<String>,
+    /// Human-readable planning notes (for example, a re-measured size that
+    /// differs from the depth-limited scan estimate).
+    pub warnings: Vec<String>,
 }
 
 /// Build a plan from discovery candidates.
@@ -156,6 +179,42 @@ pub fn build_plan(
     sink: &dyn ProgressSink,
     candidates: &[Candidate],
     selected: Option<&[String]>,
+    now_ms: u64,
+    plan_id: String,
+) -> Result<PlanBuild, PlanError> {
+    build_plan_approved(
+        root,
+        data_root,
+        platform,
+        sink,
+        candidates,
+        selected,
+        &[],
+        now_ms,
+        plan_id,
+    )
+}
+
+/// Build a plan allowing explicitly user-approved review-required
+/// candidates (Class B) in addition to planning-eligible ones.
+///
+/// Approval is an explicit, per-candidate user decision recorded by the
+/// caller after evidence review; the planner still revalidates every
+/// candidate (identity, protected locations, overlaps) before accepting
+/// it. Nothing is approved by default.
+///
+/// # Errors
+///
+/// Returns [`PlanError`] when the discovery root is not valid UTF-8.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one plan build, all inputs explicit
+pub fn build_plan_approved(
+    root: &Path,
+    data_root: &Path,
+    platform: &dyn Platform,
+    sink: &dyn ProgressSink,
+    candidates: &[Candidate],
+    selected: Option<&[String]>,
+    approved_review_ids: &[String],
     now_ms: u64,
     plan_id: String,
 ) -> Result<PlanBuild, PlanError> {
@@ -197,8 +256,55 @@ pub fn build_plan(
                 .push(exclusion(candidate, ExclusionReason::TooMany));
             continue;
         }
-        match evaluate(root, data_root, platform, sink, candidate) {
+        match evaluate(
+            root,
+            data_root,
+            platform,
+            sink,
+            candidate,
+            approved_review_ids.contains(&candidate.id.to_string()),
+        ) {
             Ok(plan_candidate) => {
+                let approved = approved_review_ids.contains(&candidate.id.to_string());
+                if granular_category(candidate.category)
+                    && plan_candidate.apparent_size >= GRANULAR_ROOT_MIN_BYTES
+                {
+                    let remaining = MAX_PLAN_CANDIDATES.saturating_sub(accepted.len());
+                    let limits = GranularLimits {
+                        max_nodes: remaining.min(GranularLimits::default().max_nodes),
+                        ..GranularLimits::default()
+                    };
+                    let (children, skipped) = plan_granular_children_with_limits(
+                        root, data_root, platform, sink, candidate, approved, limits,
+                    );
+                    if !children.is_empty() {
+                        build.warnings.push(format!(
+                            "{}: split into {} stable item(s); {} left alone (files, changing \
+                             items, protected names or limits)",
+                            candidate.path().display(),
+                            children.len(),
+                            skipped
+                        ));
+                        for child in children {
+                            if !seen_paths.insert(Path::new(&child.path).to_path_buf()) {
+                                build.excluded.push(ExcludedCandidate {
+                                    candidate_id: child.candidate_id.clone(),
+                                    path: PathBuf::from(&child.path),
+                                    reason: ExclusionReason::Duplicate,
+                                });
+                                continue;
+                            }
+                            accepted.push(child);
+                        }
+                        continue;
+                    }
+                }
+                if plan_candidate.apparent_size != candidate.apparent_size {
+                    build.warnings.push(format!(
+                        "{}: measured {} at planning; the scan estimate was {} (the scan is depth-limited)",
+                        plan_candidate.path, plan_candidate.apparent_size, candidate.apparent_size
+                    ));
+                }
                 if !seen_paths.insert(Path::new(&plan_candidate.path).to_path_buf()) {
                     build
                         .excluded
@@ -206,6 +312,40 @@ pub fn build_plan(
                     continue;
                 }
                 accepted.push(plan_candidate);
+            }
+            Err(ExclusionReason::Volatile) if granular_category(candidate.category) => {
+                let (children, skipped) = plan_granular_children(
+                    root,
+                    data_root,
+                    platform,
+                    sink,
+                    candidate,
+                    approved_review_ids.contains(&candidate.id.to_string()),
+                );
+                if children.is_empty() {
+                    build
+                        .excluded
+                        .push(exclusion(candidate, ExclusionReason::Volatile));
+                } else {
+                    build.warnings.push(format!(
+                        "{}: the folder was changing, so {} stable item(s) inside it were planned \
+                         instead; {} changing item(s) were left alone",
+                        candidate.path().display(),
+                        children.len(),
+                        skipped
+                    ));
+                    for child in children {
+                        if !seen_paths.insert(Path::new(&child.path).to_path_buf()) {
+                            build.excluded.push(ExcludedCandidate {
+                                candidate_id: child.candidate_id.clone(),
+                                path: PathBuf::from(&child.path),
+                                reason: ExclusionReason::Duplicate,
+                            });
+                            continue;
+                        }
+                        accepted.push(child);
+                    }
+                }
             }
             Err(reason) => build.excluded.push(exclusion(candidate, reason)),
         }
@@ -258,11 +398,318 @@ pub fn build_plan(
         candidates: accepted,
         estimated_apparent_bytes,
         estimated_allocated_bytes,
-        warnings: Vec::new(),
+        warnings: build.warnings.clone(),
         executed_at_unix_ms: None,
     });
 
     Ok(build)
+}
+
+/// Metadata of the nearest existing ancestor (or the path itself).
+fn nearest_existing_metadata(path: &Path) -> Option<std::fs::Metadata> {
+    let mut current = Some(path);
+    while let Some(dir) = current {
+        if let Ok(metadata) = std::fs::symlink_metadata(dir) {
+            return Some(metadata);
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+/// Categories where a volatile cache tree may be split into stable
+/// immediate children. Conservative on purpose: virtual environments,
+/// application data, databases and unknown large directories are never
+/// split (removing part of them would leave a broken or unsafe result).
+fn granular_category(category: CandidateCategory) -> bool {
+    matches!(
+        category,
+        CandidateCategory::Temp
+            | CandidateCategory::Cache
+            | CandidateCategory::NpmCache
+            | CandidateCategory::PipCache
+            | CandidateCategory::NodeModules
+            | CandidateCategory::NodeBuild
+            | CandidateCategory::NodeCache
+            | CandidateCategory::OpenCodeCache
+            | CandidateCategory::ClaudeCodeCache
+            | CandidateCategory::PythonBytecode
+    )
+}
+
+/// Conservative name guard for split children: anything that may hold
+/// credentials, tokens, browser logins or a database is never split out,
+/// even from a cache root.
+fn look_sensitive(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "secret",
+        "credential",
+        "token",
+        "password",
+        "passwd",
+        "cookie",
+        "login",
+        "auth",
+        "keystore",
+        "session",
+        ".db",
+        ".sqlite",
+        ".pem",
+        ".key",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// Bound on how many immediate children are considered for one split.
+const MAX_GRANULAR_CHILDREN: usize = 64;
+
+/// A cache candidate at least this large is split into children even if
+/// it happened to be stable during the short stability probe.
+const GRANULAR_ROOT_MIN_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Limits for bounded recursive splitting of cache-like candidates.
+#[derive(Clone, Copy)]
+struct GranularLimits {
+    max_depth: usize,
+    max_nodes: usize,
+    min_bytes: u64,
+    time_budget: std::time::Duration,
+}
+
+impl Default for GranularLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: 3,
+            max_nodes: 128,
+            min_bytes: 512 * 1024 * 1024,
+            time_budget: std::time::Duration::from_secs(30),
+        }
+    }
+}
+
+/// Recursive bounded splitter. Only allowlisted cache categories reach
+/// here. The parent is never added to `planned`; only stable acceptable
+/// descendants or (when a stable child cannot be split further) the
+/// child itself. Volatile nodes are split until a stable leaf, the
+/// depth/node/time limit, or a non-directory entry is reached; anything
+/// that still cannot be split is counted in `skipped`.
+struct GranularPlanner<'a> {
+    root: &'a Path,
+    data_root: &'a Path,
+    platform: &'a dyn Platform,
+    sink: &'a dyn ProgressSink,
+    category: CandidateCategory,
+    source: crate::core::candidate::CandidateSource,
+    risk: CandidateRisk,
+    eligibility: CleanupEligibility,
+    approved: bool,
+    limits: GranularLimits,
+    deadline: std::time::Instant,
+    nodes_left: usize,
+    planned: Vec<PlanCandidate>,
+    skipped: usize,
+}
+
+impl GranularPlanner<'_> {
+    fn exhausted(&self) -> bool {
+        self.nodes_left == 0 || std::time::Instant::now() >= self.deadline
+    }
+
+    fn template(
+        &self,
+    ) -> (
+        CandidateCategory,
+        crate::core::candidate::CandidateSource,
+        CandidateRisk,
+        CleanupEligibility,
+    ) {
+        (self.category, self.source, self.risk, self.eligibility)
+    }
+
+    /// Walk the immediate children of `dir` at `depth` (1 = children of
+    /// the original candidate).
+    fn run(&mut self, dir: &Path, depth: usize) {
+        if depth > self.limits.max_depth {
+            self.skipped += 1;
+            return;
+        }
+        let Ok(listing) = std::fs::read_dir(dir) else {
+            self.skipped += 1;
+            return;
+        };
+        let mut names: Vec<String> = listing
+            .flatten()
+            .filter_map(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .map(std::string::ToString::to_string)
+            })
+            .collect();
+        names.sort();
+        if names.len() > MAX_GRANULAR_CHILDREN {
+            // Too broad to split safely: count it skipped and leave the
+            // whole node untouched.
+            self.skipped += 1;
+            return;
+        }
+        let (category, source, risk, eligibility) = self.template();
+        for name in names {
+            if self.exhausted() {
+                self.skipped += 1;
+                continue;
+            }
+            let child_path = dir.join(&name);
+            let Ok(metadata) = std::fs::symlink_metadata(&child_path) else {
+                self.skipped += 1;
+                continue;
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                // Files are not split; symlinks are never followed.
+                self.skipped += 1;
+                continue;
+            }
+            if verify::is_protected_name(&name)
+                || verify::is_protected_location(&child_path)
+                || !verify::protected_entries(&child_path).is_empty()
+                || look_sensitive(&name)
+            {
+                self.skipped += 1;
+                continue;
+            }
+            let draft = CandidateDraft {
+                path: child_path.clone(),
+                category,
+                source,
+                apparent_size: metadata.len().max(1),
+                allocated_size: None,
+                file_count: None,
+                directory_count: None,
+                description: "Stable part of a cache folder".to_owned(),
+                evidence: vec![Evidence::new(
+                    EvidenceKind::Structure,
+                    "stable subtree of a re-measured cache folder",
+                )],
+                risk,
+                confidence: CandidateConfidence::Medium,
+                eligibility,
+            };
+            let Ok(child) = Candidate::build(draft) else {
+                self.skipped += 1;
+                continue;
+            };
+            match evaluate(
+                self.root,
+                self.data_root,
+                self.platform,
+                self.sink,
+                &child,
+                self.approved,
+            ) {
+                Ok(plan) => self.handle_stable(plan, &child_path, depth),
+                Err(ExclusionReason::Volatile) => {
+                    self.handle_volatile(&child_path, depth);
+                }
+                Err(_) => self.skipped += 1,
+            }
+        }
+    }
+
+    fn handle_stable(&mut self, plan: PlanCandidate, path: &Path, depth: usize) {
+        let split_more =
+            depth < self.limits.max_depth && plan.apparent_size >= self.limits.min_bytes;
+        if split_more {
+            let before = self.planned.len();
+            self.run(path, depth + 1);
+            if self.planned.len() == before {
+                // No acceptable child subtree: the node itself is stable,
+                // so keep it whole unless a limit now blocks progress.
+                if self.exhausted() {
+                    self.skipped += 1;
+                } else {
+                    self.accept(plan);
+                }
+            }
+        } else {
+            self.accept(plan);
+        }
+    }
+
+    fn handle_volatile(&mut self, path: &Path, depth: usize) {
+        if depth < self.limits.max_depth && !self.exhausted() {
+            let before = self.planned.len();
+            self.run(path, depth + 1);
+            if self.planned.len() == before {
+                // Entire subtree changing or nothing acceptable inside.
+                self.skipped += 1;
+            }
+        } else {
+            self.skipped += 1;
+        }
+    }
+
+    fn accept(&mut self, plan: PlanCandidate) {
+        if self.nodes_left == 0 {
+            self.skipped += 1;
+            return;
+        }
+        self.nodes_left -= 1;
+        self.planned.push(plan);
+    }
+}
+
+/// Split a cache-like candidate into bounded stable subtrees.
+///
+/// Returns `(stable_plans, skipped_count)`. The original candidate is
+/// never included in the plans.
+fn plan_granular_children(
+    root: &Path,
+    data_root: &Path,
+    platform: &dyn Platform,
+    sink: &dyn ProgressSink,
+    parent: &Candidate,
+    approved: bool,
+) -> (Vec<PlanCandidate>, usize) {
+    plan_granular_children_with_limits(
+        root,
+        data_root,
+        platform,
+        sink,
+        parent,
+        approved,
+        GranularLimits::default(),
+    )
+}
+
+fn plan_granular_children_with_limits(
+    root: &Path,
+    data_root: &Path,
+    platform: &dyn Platform,
+    sink: &dyn ProgressSink,
+    parent: &Candidate,
+    approved: bool,
+    limits: GranularLimits,
+) -> (Vec<PlanCandidate>, usize) {
+    let mut planner = GranularPlanner {
+        root,
+        data_root,
+        platform,
+        sink,
+        category: parent.category,
+        source: parent.source,
+        risk: parent.risk,
+        eligibility: parent.eligibility,
+        approved,
+        limits,
+        deadline: std::time::Instant::now() + limits.time_budget,
+        nodes_left: limits.max_nodes,
+        planned: Vec::new(),
+        skipped: 0,
+    };
+    planner.run(parent.path(), 1);
+    (planner.planned, planner.skipped)
 }
 
 fn exclusion(candidate: &Candidate, reason: ExclusionReason) -> ExcludedCandidate {
@@ -280,11 +727,22 @@ fn evaluate(
     platform: &dyn Platform,
     sink: &dyn ProgressSink,
     candidate: &Candidate,
+    user_approved_review: bool,
 ) -> Result<PlanCandidate, ExclusionReason> {
     if candidate.informational {
         return Err(ExclusionReason::Informational);
     }
-    if candidate.eligibility != CleanupEligibility::PlanningEligible {
+    let eligible = match candidate.eligibility {
+        CleanupEligibility::PlanningEligible => true,
+        // Class B: review-required candidates may enter a plan only
+        // with explicit per-candidate user approval (and Review risk);
+        // every other check below still applies unchanged.
+        CleanupEligibility::ReviewRequired => {
+            user_approved_review && candidate.risk == CandidateRisk::Review
+        }
+        CleanupEligibility::Protected => false,
+    };
+    if !eligible {
         return Err(ExclusionReason::NotPlanningEligible {
             risk: candidate.risk.as_str(),
             eligibility: candidate.eligibility.as_str(),
@@ -331,6 +789,17 @@ fn evaluate(
     crate::platform::validate_parent_chain(root, path)
         .map_err(|error| ExclusionReason::UnsafeParent(format!("{error}")))?;
 
+    // Quarantine is a same-filesystem rename (never copy-then-delete),
+    // so a target on another filesystem (e.g. /tmp on tmpfs while the
+    // holding area lives under the home volume) can never be planned.
+    // Reject it here, where the estimate is formed, instead of letting
+    // the executor skip it after the user has confirmed.
+    if let Some(storage_meta) = nearest_existing_metadata(data_root)
+        && !platform.same_filesystem(&metadata, &storage_meta)
+    {
+        return Err(ExclusionReason::DifferentFilesystem);
+    }
+
     let (fingerprint, apparent_size, allocated_size, shared_apparent, shared_allocated) = match kind
     {
         SourceKind::File => {
@@ -351,20 +820,29 @@ fn evaluate(
             let measured = measure_directory(platform, path, sink, &CancellationToken::new())
                 .map_err(ExclusionReason::IncompleteEvidence)?;
 
-            let observed_dirs = measured.summary.directories.saturating_sub(1);
-            // Identity compares every directory entry (the fingerprint's byte
-            // sum), not the deduplicated scan total. Reporting uses the
-            // allocated total.
-            if measured.fingerprint.bytes != candidate.apparent_size
-                || candidate
-                    .file_count
-                    .is_some_and(|count| count != measured.summary.files)
-                || candidate
-                    .directory_count
-                    .is_some_and(|count| count != observed_dirs)
-            {
-                return Err(ExclusionReason::ChangedSinceDiscovery);
+            // A tree whose size differs from the depth-limited scan is
+            // re-measured once more after a short pause. If it changed
+            // again it is actively being written: accepting it would
+            // promise bytes the executor must refuse minutes later.
+            if measured.fingerprint.bytes != candidate.apparent_size {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                let second = measure_directory(platform, path, sink, &CancellationToken::new())
+                    .map_err(ExclusionReason::IncompleteEvidence)?;
+                if !measured.fingerprint.matches(&second.fingerprint) {
+                    return Err(ExclusionReason::Volatile);
+                }
             }
+
+            // Discovery sizes are depth-limited (scan.max_depth) while this
+            // verification walks the whole tree. A mismatch is therefore
+            // expected for any deep candidate and is NOT evidence that the
+            // user's target changed. The plan re-measures the tree and the
+            // executor re-verifies against this plan-time fingerprint, so
+            // the approved scope is the measured one; the difference is
+            // reported as a plan warning for the confirmation screen.
+            // Everything that makes the tree untrustworthy (identity,
+            // escaping symlinks, special files, depth, unreadable entries)
+            // still rejects above.
 
             if matches!(
                 candidate.category,
@@ -463,13 +941,16 @@ fn conflict_map(candidates: &[PlanCandidate]) -> Vec<Option<usize>> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{ExclusionReason, build_plan};
+    use super::{
+        ExclusionReason, GranularLimits, build_plan, build_plan_approved,
+        plan_granular_children_with_limits,
+    };
     use crate::core::candidate::{
         Candidate, CandidateCategory, CandidateConfidence, CandidateDraft, CandidateRisk,
         CandidateSource, CleanupEligibility, Evidence, EvidenceKind,
     };
     use crate::core::scan::NoopSink;
-    use crate::platform;
+    use crate::platform::{self, Platform};
 
     fn write_file(path: &Path, bytes: usize) {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
@@ -646,6 +1127,533 @@ mod tests {
     }
 
     #[test]
+    fn approved_review_candidates_are_planned_only_with_explicit_approval() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let review = cache(dir.path(), "node_modules", 100);
+        let protected_path = cache(dir.path(), "state", 100);
+        let candidates = [
+            candidate(&review, CleanupEligibility::ReviewRequired),
+            candidate(&protected_path, CleanupEligibility::Protected),
+        ];
+        let approved: Vec<String> = candidates
+            .iter()
+            .map(|candidate| candidate.id.to_string())
+            .collect();
+
+        // Without approval nothing is planned (existing behaviour).
+        let build = plan_for(dir.path(), &candidates);
+        assert!(build.plan.is_none());
+
+        // With explicit per-candidate approval the Review-risk
+        // review-required candidate is planned; Protected never is.
+        let build = build_plan_approved(
+            dir.path(),
+            &dir.path().join("data"),
+            platform::current().as_ref(),
+            &NoopSink,
+            &candidates,
+            None,
+            &approved,
+            1_000,
+            "plan-approved".to_owned(),
+        )
+        .expect("approved plan");
+        let plan = build.plan.expect("plan");
+        assert_eq!(plan.candidates.len(), 1);
+        assert_eq!(plan.candidates[0].path, review.display().to_string());
+        assert_eq!(build.excluded.len(), 1);
+        assert_eq!(
+            build.excluded[0].reason.as_str(),
+            "not_planning_eligible",
+            "protected stays excluded even when its id is approved"
+        );
+    }
+
+    #[test]
+    fn low_risk_review_required_is_not_approved_into_a_plan() {
+        // Approval channel stays narrow: only Review-risk candidates.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = cache(dir.path(), "node_modules", 100);
+        let (bytes, files, directories) = stats(&path);
+        let low_risk = Candidate::build(CandidateDraft {
+            path: path.clone(),
+            category: CandidateCategory::NpmCache,
+            source: CandidateSource::NpmCache,
+            apparent_size: bytes,
+            allocated_size: None,
+            file_count: Some(files),
+            directory_count: Some(directories),
+            description: "test".to_owned(),
+            evidence: vec![Evidence::new(EvidenceKind::Structure, "_cacache")],
+            risk: CandidateRisk::Low,
+            confidence: CandidateConfidence::High,
+            eligibility: CleanupEligibility::ReviewRequired,
+        })
+        .expect("candidate");
+        let approved = vec![low_risk.id.to_string()];
+        let build = build_plan_approved(
+            dir.path(),
+            &dir.path().join("data"),
+            platform::current().as_ref(),
+            &NoopSink,
+            &[low_risk],
+            None,
+            &approved,
+            1_000,
+            "plan-low".to_owned(),
+        )
+        .expect("plan");
+        assert!(build.plan.is_none(), "Low-risk review stays unplanned");
+        assert_eq!(build.excluded.len(), 1);
+    }
+
+    /// Platform that reports every filesystem as a different one, to
+    /// prove the planner rejects cross-filesystem targets up front.
+    #[derive(Debug)]
+    struct CrossFilesystemPlatform(Box<dyn Platform>);
+
+    impl Platform for CrossFilesystemPlatform {
+        fn kind(&self) -> crate::platform::PlatformKind {
+            self.0.kind()
+        }
+        fn data_root(&self) -> Result<PathBuf, crate::platform::PlatformError> {
+            self.0.data_root()
+        }
+        fn home_dir(&self) -> Result<PathBuf, crate::platform::PlatformError> {
+            self.0.home_dir()
+        }
+        fn cache_dir(&self) -> Result<PathBuf, crate::platform::PlatformError> {
+            self.0.cache_dir()
+        }
+        fn temp_directories(&self) -> Result<Vec<PathBuf>, crate::platform::PlatformError> {
+            self.0.temp_directories()
+        }
+        fn volumes(
+            &self,
+        ) -> Result<Vec<crate::platform::VolumeInfo>, crate::platform::PlatformError> {
+            self.0.volumes()
+        }
+        fn same_filesystem(&self, _left: &std::fs::Metadata, _right: &std::fs::Metadata) -> bool {
+            false
+        }
+        fn allocated_size(&self, metadata: &std::fs::Metadata) -> Option<u64> {
+            self.0.allocated_size(metadata)
+        }
+        fn hard_link_count(&self, metadata: &std::fs::Metadata) -> u64 {
+            self.0.hard_link_count(metadata)
+        }
+    }
+
+    #[test]
+    fn cross_filesystem_candidates_are_excluded_at_plan_time() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = cache(dir.path(), ".npm", 100);
+        let candidates = [candidate(&path, CleanupEligibility::PlanningEligible)];
+        let platform = CrossFilesystemPlatform(platform::current());
+        let build = build_plan(
+            dir.path(),
+            &dir.path().join("data"),
+            &platform,
+            &NoopSink,
+            &candidates,
+            None,
+            1_000,
+            "plan-xfs".to_owned(),
+        )
+        .expect("plan build");
+        assert!(
+            build.plan.is_none(),
+            "cross-filesystem target never planned"
+        );
+        assert_eq!(build.excluded.len(), 1);
+        assert_eq!(
+            build.excluded[0].reason,
+            ExclusionReason::DifferentFilesystem
+        );
+        assert_eq!(build.excluded[0].reason.as_str(), "different_filesystem");
+    }
+
+    fn churner(path: PathBuf, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        std::thread::spawn(move || {
+            let mut index = 0_u64;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = std::fs::write(&path, format!("{index}"));
+                index = index.wrapping_add(1);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+    }
+
+    fn volatile_parent(dir: &Path) -> (Candidate, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let parent = dir.join("cache-root");
+        for child in ["alpha", "beta"] {
+            std::fs::create_dir_all(parent.join(child)).expect("child");
+            write_file(&parent.join(child).join("payload"), 128);
+        }
+        std::fs::create_dir_all(parent.join("churn")).expect("churn dir");
+        write_file(&parent.join("churn").join("data"), 64);
+        std::fs::create_dir_all(parent.join("state.db")).expect("protected dir");
+        write_file(&parent.join("state.db").join("x"), 8);
+        std::fs::create_dir_all(parent.join("my-secrets")).expect("secret dir");
+        write_file(&parent.join("my-secrets").join("token"), 8);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        churner(parent.join("top-churn"), std::sync::Arc::clone(&stop));
+        churner(parent.join("churn/data"), std::sync::Arc::clone(&stop));
+        let mut candidate = candidate(&parent, CleanupEligibility::ReviewRequired);
+        // Force the stability re-measurement path.
+        candidate.apparent_size = 1;
+        (candidate, stop)
+    }
+
+    #[test]
+    fn volatile_cache_parent_splits_into_stable_children() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (parent, stop) = volatile_parent(dir.path());
+        let build = build_plan_approved(
+            dir.path(),
+            &dir.path().join("data"),
+            platform::current().as_ref(),
+            &NoopSink,
+            &[parent],
+            None,
+            &[candidate_id(dir.path(), "cache-root")],
+            1_000,
+            "plan-granular".to_owned(),
+        )
+        .expect("plan");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let plan = build.plan.expect("stable children are planned");
+        let names: Vec<&str> = plan
+            .candidates
+            .iter()
+            .map(|candidate| candidate.path.as_str())
+            .collect();
+        assert!(
+            names.iter().any(|path| path.ends_with("/alpha")),
+            "{names:?}"
+        );
+        assert!(
+            names.iter().any(|path| path.ends_with("/beta")),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|path| path.ends_with("cache-root")),
+            "the volatile parent itself is never moved: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|path| path.ends_with("/churn")),
+            "a volatile child is not moved: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|path| path.ends_with("state.db")),
+            "protected entries are not split out: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|path| path.ends_with("my-secrets")),
+            "credential-like names are never split out: {names:?}"
+        );
+        // No parent/child overlap and no duplicate byte counting.
+        for left in &names {
+            for right in &names {
+                if left != right {
+                    assert!(
+                        !Path::new(left).starts_with(right),
+                        "{left} overlaps {right}"
+                    );
+                }
+            }
+        }
+        let expected: u64 = plan
+            .candidates
+            .iter()
+            .map(super::super::PlanCandidate::reclaimable_apparent_size)
+            .sum();
+        assert_eq!(plan.estimated_apparent_bytes, expected);
+        assert!(plan.estimated_apparent_bytes >= 256);
+        assert!(
+            build
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("stable item")),
+            "{:?}",
+            build.warnings
+        );
+    }
+
+    fn candidate_id(root: &Path, name: &str) -> String {
+        candidate(&root.join(name), CleanupEligibility::ReviewRequired)
+            .id
+            .to_string()
+    }
+
+    #[test]
+    fn volatile_unknown_large_directory_is_not_split() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut parent, stop) = volatile_parent(dir.path());
+        parent.category = CandidateCategory::LargeDirectory;
+        let build = build_plan_approved(
+            dir.path(),
+            &dir.path().join("data"),
+            platform::current().as_ref(),
+            &NoopSink,
+            &[parent],
+            None,
+            &[candidate_id(dir.path(), "cache-root")],
+            1_000,
+            "plan-nosplit".to_owned(),
+        )
+        .expect("plan");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(build.plan.is_none(), "unknown trees are not split");
+        assert_eq!(build.excluded[0].reason.as_str(), "volatile");
+    }
+
+    #[test]
+    fn volatile_application_data_is_never_split() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut parent, stop) = volatile_parent(dir.path());
+        parent.category = CandidateCategory::OpenCodeData;
+        parent.risk = CandidateRisk::Protected;
+        parent.eligibility = CleanupEligibility::Protected;
+        let build = build_plan_approved(
+            dir.path(),
+            &dir.path().join("data"),
+            platform::current().as_ref(),
+            &NoopSink,
+            &[parent],
+            None,
+            &[],
+            1_000,
+            "plan-opencode".to_owned(),
+        )
+        .expect("plan");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(build.plan.is_none(), "application data is never split");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn volatile_parent_skips_a_child_with_an_escaping_symlink() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (parent, stop) = volatile_parent(dir.path());
+        let escaping = dir.path().join("cache-root/leaky");
+        std::fs::create_dir_all(&escaping).expect("dir");
+        write_file(&escaping.join("file"), 16);
+        std::os::unix::fs::symlink("../../outside", escaping.join("escape")).expect("symlink");
+        let build = build_plan_approved(
+            dir.path(),
+            &dir.path().join("data"),
+            platform::current().as_ref(),
+            &NoopSink,
+            std::slice::from_ref(&parent),
+            None,
+            &[parent.id.to_string()],
+            1_000,
+            "plan-leaky".to_owned(),
+        )
+        .expect("plan");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(plan) = &build.plan {
+            assert!(
+                !plan
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.path.ends_with("/leaky")),
+                "escaping child must not be planned"
+            );
+        }
+    }
+
+    fn write_file_raw(path: &Path, bytes: usize) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("dirs");
+        }
+        std::fs::write(path, vec![b'x'; bytes]).expect("write");
+    }
+
+    #[test]
+    fn volatile_parent_recursively_splits_into_stable_grandchildren() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = dir.path().join("cache-root");
+        write_file_raw(&parent.join("alpha/payload"), 128);
+        write_file_raw(&parent.join("active/stable-grandchild/data"), 96);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        churner(parent.join("top-churn"), std::sync::Arc::clone(&stop));
+        churner(
+            parent.join("active/inner-churn"),
+            std::sync::Arc::clone(&stop),
+        );
+        let mut candidate = candidate(&parent, CleanupEligibility::ReviewRequired);
+        candidate.apparent_size = 1;
+        let (planned, skipped) = plan_granular_children_with_limits(
+            dir.path(),
+            &dir.path().join("data"),
+            platform::current().as_ref(),
+            &NoopSink,
+            &candidate,
+            true,
+            GranularLimits {
+                min_bytes: 1,
+                ..GranularLimits::default()
+            },
+        );
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let paths: Vec<&str> = planned
+            .iter()
+            .map(|candidate| candidate.path.as_str())
+            .collect();
+        assert!(
+            paths.iter().any(|path| path.ends_with("alpha")),
+            "{paths:?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.contains("active/stable-grandchild")),
+            "recursion must find stable grandchildren: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|path| path.ends_with("cache-root")
+                || path.ends_with("/active")
+                || path.ends_with("top-churn")
+                || path.ends_with("inner-churn")),
+            "volatile nodes and files are never planned: {paths:?}"
+        );
+        assert!(skipped >= 1, "changing leaf is counted skipped");
+        for left in &paths {
+            for right in &paths {
+                if left != right {
+                    assert!(
+                        !Path::new(left).starts_with(right),
+                        "overlap {left} {right}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn volatile_grandchild_is_skipped_while_stable_siblings_are_planned() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = dir.path().join("cache-root");
+        write_file_raw(&parent.join("alpha/payload"), 128);
+        write_file_raw(&parent.join("active/stable-sibling/data"), 96);
+        write_file_raw(&parent.join("active/churn-leaf/data"), 64);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        churner(parent.join("top-churn"), std::sync::Arc::clone(&stop));
+        churner(
+            parent.join("active/inner-churn"),
+            std::sync::Arc::clone(&stop),
+        );
+        churner(
+            parent.join("active/churn-leaf/data"),
+            std::sync::Arc::clone(&stop),
+        );
+        let mut candidate = candidate(&parent, CleanupEligibility::ReviewRequired);
+        candidate.apparent_size = 1;
+        let (planned, _) = plan_granular_children_with_limits(
+            dir.path(),
+            &dir.path().join("data"),
+            platform::current().as_ref(),
+            &NoopSink,
+            &candidate,
+            true,
+            GranularLimits {
+                min_bytes: 1,
+                ..GranularLimits::default()
+            },
+        );
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let paths: Vec<&str> = planned
+            .iter()
+            .map(|candidate| candidate.path.as_str())
+            .collect();
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.ends_with("stable-sibling") || path.contains("stable-sibling")),
+            "{paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|path| path.contains("churn-leaf")),
+            "changing grandchild is not planned: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn granular_limits_are_enforced() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = dir.path().join("cache-root");
+        for name in ["one", "two", "three"] {
+            write_file_raw(&parent.join(name).join("payload"), 64);
+        }
+        let candidate = candidate(&parent, CleanupEligibility::ReviewRequired);
+        let base = |limits: GranularLimits| {
+            plan_granular_children_with_limits(
+                dir.path(),
+                &dir.path().join("data"),
+                platform::current().as_ref(),
+                &NoopSink,
+                &candidate,
+                true,
+                limits,
+            )
+        };
+        // Depth limit: depth 0 means no child may be considered.
+        let (planned, skipped) = base(GranularLimits {
+            max_depth: 0,
+            min_bytes: 1,
+            ..GranularLimits::default()
+        });
+        assert_eq!(planned.len(), 0);
+        assert_eq!(skipped, 1);
+        // Node-count limit: at most one accepted node.
+        let (planned, _) = base(GranularLimits {
+            max_nodes: 1,
+            min_bytes: 1,
+            ..GranularLimits::default()
+        });
+        assert!(planned.len() <= 1, "{:?}", planned.len());
+        // Time budget: zero budget accepts nothing.
+        let (planned, skipped) = base(GranularLimits {
+            time_budget: std::time::Duration::ZERO,
+            min_bytes: 1,
+            ..GranularLimits::default()
+        });
+        assert_eq!(planned.len(), 0);
+        assert!(skipped >= 1);
+    }
+
+    #[test]
+    fn stable_large_cache_is_split_into_children_not_planned_whole() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = dir.path().join("cache-root");
+        write_file_raw(&parent.join("a/data"), 64);
+        write_file_raw(&parent.join("b/data"), 64);
+        let candidate = candidate(&parent, CleanupEligibility::ReviewRequired);
+        let (planned, _) = plan_granular_children_with_limits(
+            dir.path(),
+            &dir.path().join("data"),
+            platform::current().as_ref(),
+            &NoopSink,
+            &candidate,
+            true,
+            GranularLimits {
+                min_bytes: 1,
+                ..GranularLimits::default()
+            },
+        );
+        let paths: Vec<&str> = planned
+            .iter()
+            .map(|candidate| candidate.path.as_str())
+            .collect();
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(paths.iter().any(|path| path.ends_with("/a")));
+        assert!(paths.iter().any(|path| path.ends_with("/b")));
+        assert!(!paths.iter().any(|path| path.ends_with("cache-root")));
+    }
+
+    #[test]
     fn missing_paths_are_excluded() {
         let dir = tempfile::tempdir().expect("temp dir");
         let missing = dir.path().join("absent");
@@ -675,16 +1683,26 @@ mod tests {
     }
 
     #[test]
-    fn directories_changed_since_discovery_are_excluded() {
+    fn directory_size_drift_is_replanned_from_fresh_measurement() {
+        // Discovery is depth-limited, so a deep/active tree almost always
+        // differs from the plan-time full walk. The plan re-measures and
+        // warns instead of rejecting; the executor still verifies the
+        // plan-time fingerprint, and the user approves the measured scope.
         let dir = tempfile::tempdir().expect("temp dir");
         let path = cache(dir.path(), "cache", 100);
         let candidate = candidate(&path, CleanupEligibility::PlanningEligible);
         write_file(&path.join("content"), 50);
 
         let build = plan_for(dir.path(), &[candidate]);
-        assert_eq!(
-            build.excluded[0].reason,
-            ExclusionReason::ChangedSinceDiscovery
+        let plan = build.plan.expect("drifted tree is planned");
+        assert_eq!(plan.candidates[0].apparent_size, 50, "fresh measurement");
+        assert!(
+            build
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("scan estimate")),
+            "{:?}",
+            build.warnings
         );
     }
 
@@ -693,7 +1711,9 @@ mod tests {
     fn directories_with_unverifiable_content_are_excluded() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = cache(dir.path(), "cache", 100);
-        std::os::unix::fs::symlink(path.join("content"), path.join("link")).expect("symlink");
+        // A relative link that climbs out of the tree changes meaning when
+        // the directory is moved; contained/absolute links are allowed.
+        std::os::unix::fs::symlink("../../outside", path.join("link")).expect("symlink");
 
         let candidate = candidate(&path, CleanupEligibility::PlanningEligible);
         let build = plan_for(dir.path(), &[candidate]);

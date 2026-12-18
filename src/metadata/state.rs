@@ -16,7 +16,7 @@ use super::storage;
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 
 /// Root state document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
     /// Schema version of this document.
@@ -25,6 +25,13 @@ pub struct State {
     pub first_seen_unix_ms: u64,
     /// The most recent command that completed its startup checks.
     pub last_run: Option<RunRecord>,
+    /// Summary of the most recent AI investigation, when one has run.
+    ///
+    /// Additive and optional: documents written before AI investigations
+    /// existed simply have no such field. Contains no transcript and no
+    /// secret — see `agent::config::RunSummary`.
+    #[serde(default)]
+    pub last_agent_run: Option<crate::agent::config::RunSummary>,
 }
 
 /// One recorded invocation.
@@ -47,6 +54,7 @@ impl State {
             schema_version: STATE_SCHEMA_VERSION,
             first_seen_unix_ms,
             last_run: None,
+            last_agent_run: None,
         }
     }
 
@@ -106,6 +114,20 @@ impl State {
 mod tests {
     use super::{STATE_SCHEMA_VERSION, State};
     use crate::metadata::MetadataError;
+
+    #[test]
+    fn a_state_without_an_agent_run_still_loads() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("state.json");
+        std::fs::write(
+            &path,
+            br#"{"schema_version": 1, "first_seen_unix_ms": 5, "last_run": null}"#,
+        )
+        .expect("seed");
+        let loaded = State::load(&path).expect("load").expect("present");
+        assert_eq!(loaded.first_seen_unix_ms, 5);
+        assert!(loaded.last_agent_run.is_none());
+    }
 
     #[test]
     fn new_state_has_no_last_run() {

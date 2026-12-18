@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 pub use fingerprint::{
     DirectoryFingerprint, FingerprintAccumulator, MeasuredDirectory, measure_directory,
 };
-pub use planner::{ExcludedCandidate, ExclusionReason, PlanBuild, build_plan};
+pub use planner::{ExcludedCandidate, ExclusionReason, PlanBuild, build_plan, build_plan_approved};
 pub use store::{PlanError, PlanStore, next_plan_id};
 
 use crate::quarantine::SourceKind;

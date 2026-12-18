@@ -15,10 +15,19 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-pub use backup::{BackupInfo, BackupVerification, create_backup, verify_backup};
+pub use backup::{
+    BackupInfo, BackupVerification, create_backup, same_disk_warning, same_physical_disk,
+    verify_backup,
+};
 pub use inspect::{Inspection, SafetyStatus, inspect};
-pub use maintain::{CleanupOutcome, CleanupPlan, CleanupRequest, cleanup, plan_cleanup};
-pub use proc::{AccessReport, SafetyProbe, SystemProbe};
+pub use maintain::{
+    CleanupOutcome, CleanupPlan, CleanupRequest, ProjectAnalysis, ProjectInfo, SessionInfo,
+    analyze_projects, cleanup, plan_cleanup,
+};
+pub use proc::{
+    AUDITED_OPENCODE_VERSION, AccessReport, ProcessInfo, SafetyProbe, ShutdownOutcome, SystemProbe,
+    check_opencode_cli_version, shutdown_opencode,
+};
 pub use state::{
     OperationPhase, OperationRecord, OperationStatus, OperationStore, RecoveryState, status,
 };

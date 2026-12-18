@@ -29,9 +29,9 @@
 
 #![allow(unsafe_code)] // confined to the libc calls below, each documented.
 
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::io::RawFd;
 use std::path::{Component, Path};
 
@@ -160,6 +160,52 @@ impl DirFd {
         }
     }
 
+    /// `statx` a direct child through this directory for optional kernel
+    /// metadata (mount id or birth time). Returns `Ok(None)` when the kernel
+    /// or filesystem does not report the requested field.
+    fn statx_extra(&self, name: &OsStr, mask: u32) -> io::Result<Option<libc::statx>> {
+        let c = cstring(name)?;
+        let mut statx = std::mem::MaybeUninit::<libc::statx>::zeroed();
+        // SAFETY: valid descriptor, NUL-terminated name, writable buffer.
+        let result = unsafe {
+            libc::statx(
+                self.fd,
+                c.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+                mask,
+                statx.as_mut_ptr(),
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: statx returned success and initialized the buffer.
+        let statx = unsafe { statx.assume_init() };
+        Ok((statx.stx_mask & mask != 0).then_some(statx))
+    }
+
+    /// Kernel mount id for a direct child, when reported by the kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error.
+    pub fn mount_id(&self, name: &OsStr) -> io::Result<Option<u64>> {
+        Ok(self
+            .statx_extra(name, libc::STATX_MNT_ID)?
+            .map(|statx| statx.stx_mnt_id))
+    }
+
+    /// File birth time for a direct child, when reported by the filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error.
+    pub fn birth_time(&self, name: &OsStr) -> io::Result<Option<(i64, i64)>> {
+        Ok(self
+            .statx_extra(name, libc::STATX_BTIME)?
+            .map(|statx| (statx.stx_btime.tv_sec, i64::from(statx.stx_btime.tv_nsec))))
+    }
+
     /// `fstat` this directory descriptor.
     ///
     /// # Errors
@@ -207,6 +253,187 @@ impl DirFd {
         } else {
             Err(io::Error::last_os_error())
         }
+    }
+
+    /// Recursively remove a direct child using descriptor-relative
+    /// syscalls only.
+    ///
+    /// Every directory is opened with `openat2(RESOLVE_BENEATH |
+    /// RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` relative to its pinned
+    /// parent (or an audited single-component `openat(O_NOFOLLOW)` on
+    /// kernels without `openat2`); symlinks are unlinked, never followed;
+    /// files and directories are removed with `unlinkat` through the
+    /// pinned parent. No path-based recursive helper is used.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error. A failure may leave a partially
+    /// deleted tree; the caller must treat the payload as recovery state.
+    pub fn remove_entry_tree(&self, name: &OsStr) -> io::Result<()> {
+        self.remove_tree_inner(name, 0, &|_, _| {})
+    }
+
+    /// `unlinkat` a direct child (file/symlink or empty directory).
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error.
+    pub fn unlink_child(&self, name: &OsStr, directory: bool) -> io::Result<()> {
+        let c = cstring(name)?;
+        let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
+        // SAFETY: valid descriptor and NUL-terminated name.
+        let result = unsafe { libc::unlinkat(self.fd, c.as_ptr(), flags) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// List entry names through `fdopendir` on a duplicate of this fd.
+    ///
+    /// Entries are returned as raw names; `.` and `..` are omitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error.
+    pub fn names(&self) -> io::Result<Vec<OsString>> {
+        self.read_names()
+    }
+
+    /// Read the target of a symlink entry without following it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error (`EINVAL` when the entry is not a
+    /// symlink).
+    pub fn read_link(&self, name: &OsStr) -> io::Result<OsString> {
+        let c = cstring(name)?;
+        let mut capacity = 256_usize;
+        loop {
+            let mut buffer = vec![0_u8; capacity];
+            // SAFETY: valid descriptor, NUL-terminated name, writable buffer.
+            let length = unsafe {
+                libc::readlinkat(
+                    self.fd,
+                    c.as_ptr(),
+                    buffer.as_mut_ptr().cast::<libc::c_char>(),
+                    buffer.len(),
+                )
+            };
+            if length < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            let length = usize::try_from(length).unwrap_or(usize::MAX);
+            if length < buffer.len() {
+                buffer.truncate(length);
+                return Ok(OsString::from_vec(buffer));
+            }
+            capacity = capacity
+                .checked_mul(2)
+                .filter(|size| *size <= 1024 * 1024)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "symlink target is longer than the supported limit",
+                    )
+                })?;
+        }
+    }
+
+    fn read_names(&self) -> io::Result<Vec<OsString>> {
+        // SAFETY: dup of a valid descriptor; fdopendir takes ownership of
+        // the duplicate and closedir releases it exactly once.
+        let duplicate = unsafe { libc::dup(self.fd) };
+        if duplicate < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let stream = unsafe { libc::fdopendir(duplicate) };
+        if stream.is_null() {
+            // SAFETY: fdopendir failed, so the duplicate is still ours.
+            let _closed = unsafe { libc::close(duplicate) };
+            return Err(io::Error::last_os_error());
+        }
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: readdir through a live DIR stream; errno is cleared
+            // before the call so end-of-directory and errors are distinct.
+            unsafe {
+                *libc::__errno_location() = 0;
+            }
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                let errno = unsafe { *libc::__errno_location() };
+                if errno == libc::EINTR {
+                    continue;
+                }
+                // SAFETY: the stream is owned here and closed once.
+                let _closed = unsafe { libc::closedir(stream) };
+                if errno != 0 {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+                return Ok(names);
+            }
+            // SAFETY: readdir returned a valid entry whose d_name is
+            // NUL-terminated.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let bytes = name.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            names.push(OsString::from_vec(bytes.to_vec()));
+        }
+    }
+
+    fn remove_tree_inner(
+        &self,
+        name: &OsStr,
+        depth: usize,
+        hook: &dyn Fn(&OsStr, bool),
+    ) -> io::Result<()> {
+        if depth > 512 {
+            return Err(io::Error::other(
+                "directory nesting is deeper than the deletion limit",
+            ));
+        }
+        let stat = self.stat(name)?;
+        if !stat.is_dir() {
+            // Regular files, symlinks and special files are unlinked
+            // through the pinned parent; symlinks are never followed.
+            return self.unlink_child(name, false);
+        }
+        let dir = Self::open_beneath(self, Path::new(name))?;
+        for child in dir.read_names()? {
+            hook(&child, false);
+            dir.remove_tree_inner(&child, depth + 1, hook)?;
+        }
+        // The name must still refer to the directory we traversed before
+        // removing it; a concurrent rename/replacement is refused instead
+        // of deleting a different object.
+        hook(name, true);
+        let opened = dir.fstat()?;
+        let current = self.stat(name)?;
+        if opened.device != current.device || opened.inode != current.inode || !current.is_dir() {
+            return Err(io::Error::other(
+                "directory changed during deletion; partial removal needs recovery",
+            ));
+        }
+        self.unlink_child(name, true)
+    }
+
+    /// Test-only variant with a per-entry hook, used to build deterministic
+    /// race fixtures (swap a file/directory between validation and unlink).
+    #[cfg(test)]
+    pub(crate) fn remove_entry_tree_with_hook(
+        &self,
+        name: &OsStr,
+        hook: &dyn Fn(&OsStr, bool),
+    ) -> io::Result<()> {
+        self.remove_tree_inner(name, 0, hook)
     }
 
     /// Atomically rename `from` in this directory to `to` in `destination`.
@@ -576,5 +803,188 @@ mod tests {
         let (parent, name) = split_beneath(dir.path(), &dir.path().join("a/b")).expect("split");
         assert_eq!(parent.0, Path::new("a"));
         assert_eq!(name, std::ffi::OsString::from("b"));
+    }
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use crate::platform::anchored::DirFd;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    fn write(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        std::fs::write(path, bytes).expect("write");
+    }
+
+    #[test]
+    fn removes_nested_files_and_directories_fd_relative() {
+        let dir = tempfile::tempdir().expect("temp");
+        write(&dir.path().join("tree/a/b/file"), b"x");
+        std::fs::create_dir_all(dir.path().join("tree/empty")).expect("empty");
+        let parent = DirFd::open_root(dir.path()).expect("open");
+        parent
+            .remove_entry_tree(OsStr::new("tree"))
+            .expect("remove");
+        assert!(!dir.path().join("tree").exists());
+        assert!(dir.path().join("tree").parent().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_unlinked_without_touching_their_target() {
+        let dir = tempfile::tempdir().expect("temp");
+        write(&dir.path().join("sentinel/keep"), b"keep");
+        std::fs::create_dir_all(dir.path().join("tree/sub")).expect("dir");
+        std::os::unix::fs::symlink(
+            dir.path().join("sentinel/keep"),
+            dir.path().join("tree/sub/link"),
+        )
+        .expect("symlink");
+        let parent = DirFd::open_root(dir.path()).expect("open");
+        parent
+            .remove_entry_tree(OsStr::new("tree"))
+            .expect("remove");
+        assert!(!dir.path().join("tree").exists());
+        assert_eq!(
+            std::fs::read(dir.path().join("sentinel/keep")).expect("sentinel"),
+            b"keep"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_for_a_symlink_is_unlinked_not_followed() {
+        let dir = tempfile::tempdir().expect("temp");
+        write(&dir.path().join("sentinel/keep"), b"keep");
+        write(&dir.path().join("tree/file"), b"file");
+        let parent = DirFd::open_root(dir.path()).expect("open");
+        let tree = dir.path().join("tree");
+        let sentinel = dir.path().join("sentinel/keep");
+        parent
+            .remove_entry_tree_with_hook(OsStr::new("tree"), &|name, finishing| {
+                if !finishing && name == OsStr::new("file") {
+                    let _ = std::fs::remove_file(tree.join("file"));
+                    let _ = std::os::unix::fs::symlink(&sentinel, tree.join("file"));
+                }
+            })
+            .expect("remove");
+        assert_eq!(std::fs::read(&sentinel).expect("sentinel"), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_replaced_before_directory_unlink_is_refused() {
+        let dir = tempfile::tempdir().expect("temp");
+        write(&dir.path().join("tree/victim/file"), b"x");
+        let parent = DirFd::open_root(dir.path()).expect("open");
+        let tree = dir.path().join("tree");
+        let replacement = dir.path().join("replacement");
+        std::fs::create_dir_all(&replacement).expect("replacement");
+        std::fs::write(replacement.join("keep"), b"keep").expect("keep");
+        let result = parent.remove_entry_tree_with_hook(OsStr::new("tree"), &|name, finishing| {
+            if finishing && name == OsStr::new("victim") {
+                std::fs::remove_dir(tree.join("victim")).expect("remove victim");
+                std::fs::create_dir(tree.join("victim")).expect("replacement");
+                std::fs::write(tree.join("victim/keep"), b"keep").expect("write");
+            }
+        });
+        assert!(result.is_err(), "a replaced directory must not be removed");
+        assert!(
+            tree.join("victim/keep").exists(),
+            "replacement contents untouched"
+        );
+        assert!(
+            replacement.join("keep").exists(),
+            "external sentinel untouched"
+        );
+    }
+
+    #[test]
+    fn pinned_parent_deletes_through_the_descriptor_after_a_rename() {
+        let dir = tempfile::tempdir().expect("temp");
+        write(&dir.path().join("parent/tree/file"), b"x");
+        let parent = DirFd::open_root(&dir.path().join("parent")).expect("open");
+        std::fs::rename(dir.path().join("parent"), dir.path().join("moved")).expect("rename");
+        std::fs::create_dir_all(dir.path().join("parent")).expect("replacement");
+        std::fs::write(dir.path().join("parent/sentinel"), b"keep").expect("sentinel");
+        parent
+            .remove_entry_tree(OsStr::new("tree"))
+            .expect("remove through fd");
+        assert!(!dir.path().join("moved/tree").exists());
+        assert!(
+            dir.path().join("parent/sentinel").exists(),
+            "replacement untouched"
+        );
+    }
+
+    #[test]
+    fn removal_refuses_trees_deeper_than_the_limit_without_deleting() {
+        let dir = tempfile::tempdir().expect("temp");
+        let mut deep = dir.path().join("tree");
+        std::fs::create_dir_all(&deep).expect("root");
+        for _ in 0..520 {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).expect("deep tree");
+        std::fs::write(deep.join("bottom"), b"x").expect("bottom");
+        std::fs::write(dir.path().join("sentinel"), b"keep").expect("sentinel");
+        let parent = DirFd::open_root(dir.path()).expect("open");
+        let error = parent
+            .remove_entry_tree(OsStr::new("tree"))
+            .expect_err("depth limit must refuse");
+        assert!(
+            error.to_string().contains("nesting"),
+            "unexpected error: {error}"
+        );
+        assert!(dir.path().join("tree").exists(), "tree left for recovery");
+        assert_eq!(
+            std::fs::read(dir.path().join("sentinel")).expect("sentinel"),
+            b"keep"
+        );
+    }
+
+    #[test]
+    fn removes_a_large_directory_fd_relative() {
+        let dir = tempfile::tempdir().expect("temp");
+        std::fs::create_dir_all(dir.path().join("tree/many")).expect("dirs");
+        for index in 0..300 {
+            std::fs::write(dir.path().join(format!("tree/many/f{index:03}")), b"x").expect("entry");
+        }
+        std::fs::write(dir.path().join("sentinel"), b"keep").expect("sentinel");
+        let parent = DirFd::open_root(dir.path()).expect("open");
+        parent
+            .remove_entry_tree(OsStr::new("tree"))
+            .expect("remove many");
+        assert!(!dir.path().join("tree").exists());
+        assert_eq!(
+            std::fs::read(dir.path().join("sentinel")).expect("sentinel"),
+            b"keep"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_concurrent_rename_during_traversal_never_touches_outside_sentinels() {
+        let dir = tempfile::tempdir().expect("temp");
+        write(&dir.path().join("sentinel/keep"), b"keep");
+        write(&dir.path().join("tree/a/file"), b"a");
+        write(&dir.path().join("tree/b/file"), b"b");
+        let parent = DirFd::open_root(dir.path()).expect("open");
+        let tree = dir.path().join("tree");
+        let sentinel = dir.path().join("sentinel/keep");
+        let result = parent.remove_entry_tree_with_hook(OsStr::new("tree"), &|name, _| {
+            if name == OsStr::new("a") {
+                // Move a sibling away during traversal; the deletion stays
+                // inside the pinned tree and refuses the changed entry.
+                let _ = std::fs::rename(tree.join("b"), dir.path().join("displaced-b"));
+            }
+        });
+        let _ = result;
+        assert_eq!(std::fs::read(&sentinel).expect("sentinel"), b"keep");
+        assert!(
+            dir.path().join("displaced-b").exists(),
+            "moved entry survives outside pinned traversal"
+        );
     }
 }

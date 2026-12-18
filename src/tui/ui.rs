@@ -5,7 +5,7 @@
 //! scans run on their own worker threads.
 
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
@@ -13,10 +13,10 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use crate::report::format_bytes;
 
 use super::app::{App, ScanStatus, View};
-use super::cleanup_summary::{CleanupGroup, GroupSummary, group_for_name};
+use super::cleanup_summary::{CategoryRow, category_rows, group_for_name};
 
 /// Dark navy background, restrained accents.
-mod theme {
+pub(crate) mod theme {
     use ratatui::style::Color;
 
     pub const BACKGROUND: Color = Color::Rgb(17, 15, 21);
@@ -36,7 +36,7 @@ fn base_style() -> Style {
     Style::default().bg(theme::BACKGROUND).fg(theme::TEXT)
 }
 
-fn block(title: &'static str) -> Block<'static> {
+pub(crate) fn block(title: &'static str) -> Block<'static> {
     Block::default()
         .title(Line::from(Span::styled(
             format!(" {title} "),
@@ -61,12 +61,17 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         return;
     }
 
+    if app.ai_setup().is_some() {
+        super::agent_ui::render_setup(frame, app, content_rect(area));
+        return;
+    }
+
     if app.welcome() {
         let root = app
             .default_request()
             .ok()
             .map(|request| request.root.as_path());
-        crate::tui::welcome::render(frame, root, app.volumes(), area);
+        crate::tui::welcome::render(frame, root, app.volumes(), content_rect(area));
         return;
     }
 
@@ -75,15 +80,25 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
             if app.advanced() {
                 render_advanced_overview(frame, app, area);
             } else {
-                render_home(frame, app, content_rect(area));
+                render_disk_overview(frame, app, content_rect(area));
             }
         }
         View::Results => render_results(frame, app, area),
         View::Discovery => render_review(frame, app, area),
         View::Quarantine => render_quarantine(frame, app, area),
         View::Sqlite => render_sqlite(frame, app, area),
-        View::Summary => render_summary_view(frame, app, content_rect(area)),
-        View::Outcome => render_cleanup_result(frame, app, content_rect(area)),
+        View::Summary => render_cleanup_results(frame, app, content_rect(area)),
+        View::Review => render_cleanup_review(frame, app, area),
+        View::Why => render_why(frame, app, content_rect(area)),
+        View::OpenCode => {
+            #[cfg(all(target_os = "linux", feature = "sqlite"))]
+            render_opencode(frame, app, content_rect(area));
+            #[cfg(not(all(target_os = "linux", feature = "sqlite")))]
+            render_opencode_unavailable(frame, content_rect(area));
+        }
+        View::Outcome => render_recovery_summary(frame, app, content_rect(area)),
+        View::AiSettings => super::agent_ui::render_ai_settings(frame, app, content_rect(area)),
+        View::Agent => super::agent_ui::render_agent(frame, app, area),
         View::Holding => render_holding(frame, app, content_rect(area)),
     }
 }
@@ -122,12 +137,12 @@ fn truncate_chars(value: &str, max: usize) -> String {
     text
 }
 
-fn render_body(frame: &mut Frame<'_>, lines: Vec<Line<'static>>, area: Rect) {
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+pub(crate) fn render_body(frame: &mut Frame<'_>, lines: Vec<Line<'static>>, area: Rect) {
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
-fn action_footer(frame: &mut Frame<'_>, area: Rect, action: &str, hint: &str) {
-    let hint = if super::guided::ascii_glyphs() {
+pub(crate) fn action_footer(frame: &mut Frame<'_>, area: Rect, action: &str, hint: &str) {
+    let hint = if crate::tui::guided::ascii_glyphs() {
         hint.replace('·', "|")
     } else {
         hint.to_owned()
@@ -144,13 +159,22 @@ fn action_footer(frame: &mut Frame<'_>, area: Rect, action: &str, hint: &str) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-const CONTENT_MAX_WIDTH: u16 = 86;
+/// Readable cap for the left-anchored content column. Wide terminals
+/// use up to this many columns (was 90, which left half of a ~170-col
+/// terminal empty); narrow terminals always get the full width minus
+/// margins.
+const CONTENT_MAX_WIDTH: u16 = 160;
+const CONTENT_MARGIN: u16 = 2;
 
-/// One shared content column for guided screens.
+/// One shared content column for guided screens, anchored at the left margin.
 fn content_rect(area: Rect) -> Rect {
-    let width = area.width.min(CONTENT_MAX_WIDTH);
+    let margin = CONTENT_MARGIN.min(area.width);
+    let width = area
+        .width
+        .saturating_sub(margin.saturating_mul(2))
+        .clamp(1, CONTENT_MAX_WIDTH);
     Rect {
-        x: area.x + (area.width - width) / 2,
+        x: area.x + margin,
         y: area.y,
         width,
         height: area.height,
@@ -202,13 +226,22 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn disk_text_line(usage: Option<super::welcome::DiskUsage>) -> Line<'static> {
+fn disk_text_line(usage: Option<super::welcome::DiskUsage>, width: u16) -> Line<'static> {
     match usage {
+        Some(usage) if width < 42 => Line::from(Span::styled(
+            format!(
+                "Disk: {} / {} ({}%)",
+                crate::tui::guided::format_size(usage.used_bytes),
+                crate::tui::guided::format_size(usage.total_bytes),
+                super::welcome::used_percent(usage.used_bytes, usage.total_bytes)
+            ),
+            Style::default().fg(theme::TEXT),
+        )),
         Some(usage) => Line::from(Span::styled(
             format!(
                 "Your disk: {} used of {} ({}%)",
-                super::guided::format_size(usage.used_bytes),
-                super::guided::format_size(usage.total_bytes),
+                crate::tui::guided::format_size(usage.used_bytes),
+                crate::tui::guided::format_size(usage.total_bytes),
                 super::welcome::used_percent(usage.used_bytes, usage.total_bytes)
             ),
             Style::default().fg(theme::TEXT),
@@ -220,103 +253,11 @@ fn disk_text_line(usage: Option<super::welcome::DiskUsage>) -> Line<'static> {
     }
 }
 
-fn summary_parts(
-    summary: &super::cleanup_summary::CleanupSummary,
-    usage: Option<super::welcome::DiskUsage>,
-) -> (u64, u64, u64, u64) {
-    let usage = usage.unwrap_or(super::welcome::DiskUsage {
-        used_bytes: 0,
-        total_bytes: 0,
-    });
-    let used = usage.used_bytes.min(usage.total_bytes);
-    let safe = summary.safe_bytes.min(used);
-    let left = summary
-        .review_bytes
-        .saturating_add(summary.protected_bytes)
-        .min(used.saturating_sub(safe));
-    let other = used.saturating_sub(safe.saturating_add(left));
-    let free = usage.total_bytes.saturating_sub(used);
-    (safe, left, other, free)
-}
-
-fn summary_disk_bar(
-    summary: &super::cleanup_summary::CleanupSummary,
-    usage: super::welcome::DiskUsage,
-    width: u16,
-    glyphs: super::guided::BarGlyphs,
-) -> (Line<'static>, bool) {
-    let (safe, left, other, _) = summary_parts(summary, Some(usage));
-    let segments = [
-        super::bars::Segment {
-            bytes: safe,
-            glyph: glyphs.safe,
-            color: Some(theme::GREEN),
-        },
-        super::bars::Segment {
-            bytes: left,
-            glyph: glyphs.decision,
-            color: Some(theme::BLUE_GREY),
-        },
-        super::bars::Segment {
-            bytes: other,
-            glyph: glyphs.untouched,
-            color: Some(theme::DIM),
-        },
-    ];
-    guided_bar_plain(usage.total_bytes, &segments, width, glyphs.free)
-}
-
-fn summary_legend(
-    summary: &super::cleanup_summary::CleanupSummary,
-    usage: Option<super::welcome::DiskUsage>,
-    width: u16,
-    glyphs: super::guided::BarGlyphs,
-) -> Vec<Line<'static>> {
-    let (safe, left, other, free) = summary_parts(summary, usage);
-    let label_width = usize::from(width).saturating_sub(12);
-    [
-        (glyphs.safe, super::guided::SAFE_TO_MOVE, safe, theme::GREEN),
-        (
-            glyphs.decision,
-            super::guided::LEFT_ALONE,
-            left,
-            theme::BLUE_GREY,
-        ),
-        (
-            glyphs.untouched,
-            super::guided::EVERYTHING_ELSE,
-            other,
-            theme::DIM,
-        ),
-        (glyphs.free, super::guided::FREE, free, theme::MUTED),
-    ]
-    .into_iter()
-    .map(|(glyph, label, bytes, color)| {
-        Line::from(vec![
-            Span::styled(glyph.to_string(), Style::default().fg(color)),
-            Span::raw(" "),
-            Span::styled(
-                format!("{label:<label_width$}"),
-                Style::default().fg(theme::MUTED),
-            ),
-            Span::styled(
-                format!("{:>10}", super::guided::format_size(bytes)),
-                Style::default().fg(theme::TEXT),
-            ),
-        ])
-    })
-    .collect()
-}
-
-#[allow(clippy::too_many_lines)] // one responsive pre-scan home
-fn render_home(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    if app.discovery().report().is_some() {
-        render_summary_view(frame, app, area);
-        return;
-    }
-    let show_logo = area.height >= 30;
-    let logo = if show_logo {
-        home_logo(area.width)
+#[allow(clippy::too_many_lines)] // one disk overview
+fn render_disk_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let width = area.width;
+    let logo = if area.height >= 30 {
+        home_logo(width)
     } else {
         vec![Line::from(Span::styled(
             "CLEANFORGE",
@@ -328,36 +269,84 @@ fn render_home(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let logo_height = u16::try_from(logo.len()).unwrap_or(0);
     let chunks = Layout::vertical([
         Constraint::Length(logo_height),
-        Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(2),
     ])
     .split(area);
-    frame.render_widget(Paragraph::new(logo).alignment(Alignment::Left), chunks[0]);
-    frame.render_widget(
-        Paragraph::new(vec![disk_text_line(current_disk(app))]),
-        chunks[1],
-    );
+    frame.render_widget(Paragraph::new(logo), chunks[0]);
 
+    let report = app.discovery().report();
+    let scanned = report.is_some();
+    let running = app.discovery().status().is_running() || app.status().is_running();
+    let failed = matches!(app.discovery().status(), ScanStatus::Failed { .. })
+        || matches!(app.status(), ScanStatus::Failed { .. });
+    let usage = current_disk(app);
     let mut body: Vec<Line<'static>> = Vec::new();
-    if app.discovery().status().is_running() || app.status().is_running() {
+    if area.height >= 18 && !running && !failed {
+        body.push(Line::from(Span::styled(
+            "Free up space. Stay in control.",
+            Style::default().fg(theme::TEXT),
+        )));
+        body.push(Line::from(""));
+        if !scanned {
+            body.push(Line::from(Span::styled(
+                "Let's find what you can safely remove.",
+                Style::default().fg(theme::MUTED),
+            )));
+            body.push(Line::from(""));
+        }
+    }
+    body.push(disk_text_line(usage, width));
+    if let Some(usage) = usage {
+        let used = usage.used_bytes.min(usage.total_bytes);
+        let (bar, _) = guided_bar_plain(
+            usage.total_bytes,
+            &[super::bars::Segment {
+                bytes: used,
+                glyph: super::guided::BarGlyphs::current().untouched,
+                color: Some(theme::DIM),
+            }],
+            width,
+            super::guided::BarGlyphs::current().free,
+        );
+        body.push(bar);
+        if area.height >= 20 {
+            body.push(Line::from(Span::styled(
+                format!(
+                    "Available: {}",
+                    super::guided::format_size(usage.total_bytes.saturating_sub(used))
+                ),
+                Style::default().fg(theme::TEXT),
+            )));
+        }
+    }
+    if area.height >= 18 {
+        body.push(Line::from(Span::styled(
+            "─".repeat(usize::from(width)),
+            Style::default().fg(theme::BORDER),
+        )));
+    }
+
+    if running {
+        body.push(Line::from(Span::styled(
+            "SCANNING YOUR DISK",
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )));
         let snapshot = if app.discovery().status().is_running() {
             app.discovery().progress().snapshot()
         } else {
             app.progress().snapshot()
         };
-        body.push(Line::from(Span::styled(
-            "CHECKING YOUR DISK",
-            Style::default().fg(theme::MUTED),
-        )));
-        let width = area.width;
+        let cells = usize::from(width);
         let filled = usize::try_from(snapshot.files / 2)
             .unwrap_or(usize::MAX)
-            .min(usize::from(width));
+            .min(cells);
         let glyphs = super::guided::BarGlyphs::current();
         let mut bar = String::new();
-        for index in 0..width {
-            bar.push(if usize::from(index) < filled {
+        for index in 0..cells {
+            bar.push(if index < filled {
                 glyphs.safe
             } else {
                 glyphs.empty
@@ -372,31 +361,18 @@ fn render_home(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 "{} files inspected…",
                 super::guided::format_count(usize::try_from(snapshot.files).unwrap_or(usize::MAX))
             ),
-            Style::default()
-                .fg(theme::ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme::TEXT),
         )));
         body.push(Line::from(Span::styled(
             "This only looks. Nothing is moved or deleted.",
             Style::default().fg(theme::MUTED),
         )));
-    } else if let ScanStatus::Failed { .. } = app.discovery().status() {
+    } else if failed {
         body.push(Line::from(Span::styled(
-            "CHECK COULD NOT FINISH",
+            "SCAN COULD NOT FINISH",
             Style::default().fg(theme::AMBER),
         )));
-        for line in wrap_words(super::guided::CHECK_FAILED, usize::from(area.width)) {
-            body.push(Line::from(Span::styled(
-                line,
-                Style::default().fg(theme::TEXT),
-            )));
-        }
-    } else if let ScanStatus::Failed { .. } = app.status() {
-        body.push(Line::from(Span::styled(
-            "CHECK COULD NOT FINISH",
-            Style::default().fg(theme::AMBER),
-        )));
-        for line in wrap_words(super::guided::CHECK_FAILED, usize::from(area.width)) {
+        for line in wrap_words(super::guided::CHECK_FAILED, usize::from(width)) {
             body.push(Line::from(Span::styled(
                 line,
                 Style::default().fg(theme::TEXT),
@@ -404,510 +380,1023 @@ fn render_home(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
     } else {
         body.push(Line::from(Span::styled(
-            "READY TO CHECK",
+            "Cleanup opportunities",
             Style::default().fg(theme::MUTED),
         )));
-        for line in wrap_words(
-            "Find temporary files and caches you can safely clean.",
-            usize::from(area.width),
-        ) {
+        let summary = app.cleanup_summary();
+        let rows = summary.as_ref().map_or_else(
+            || category_rows(&super::cleanup_summary::CleanupSummary::default()),
+            category_rows,
+        );
+        let (held_count, held_bytes) = app.held_summary();
+        let reserve = if held_count > 0 { 2 } else { 0 };
+        let shown = usize::from(chunks[1].height)
+            .saturating_sub(body.len())
+            .saturating_sub(reserve)
+            .max(1)
+            .min(rows.len());
+        for row in rows.iter().take(shown) {
+            let name_width = usize::from(width).saturating_sub(18).clamp(8, 24);
+            let status = overview_status(app, row, scanned, usize::from(width));
+            body.push(Line::from(vec![
+                Span::styled(
+                    format!("{:<name_width$}", truncate_chars(row.name, name_width)),
+                    Style::default().fg(theme::TEXT),
+                ),
+                Span::raw("  "),
+                Span::styled(status.0, Style::default().fg(status.1)),
+            ]));
+        }
+        if held_count > 0 {
+            body.push(Line::from(""));
             body.push(Line::from(Span::styled(
-                line,
+                format!(
+                    "{} item(s) in safety storage ({}). Press r to restore.",
+                    super::guided::format_count(held_count),
+                    super::guided::format_size(held_bytes)
+                ),
                 Style::default().fg(theme::TEXT),
             )));
         }
-        body.push(Line::from(""));
+        if let Some(notice) = app.notice() {
+            body.push(Line::from(Span::styled(
+                notice.to_owned(),
+                Style::default().fg(theme::AMBER),
+            )));
+        }
+    }
+    render_body(frame, body, chunks[1]);
+
+    let recheck = app.opencode_status().recheckable();
+    let (action, hint) = if running {
+        (
+            "Scanning…",
+            "This only checks   ·   ? help   ·   q quit".to_owned(),
+        )
+    } else if failed {
+        ("[ ENTER ] Try again", "? help   ·   q quit".to_owned())
+    } else if scanned {
+        (
+            "[ ENTER ] Review & clean",
+            if width < 60 {
+                "S rescan · d details · i AI check · ? help".to_owned()
+            } else {
+                "S rescan   ·   d details   ·   i AI check   ·   m AI settings   ·   ? help   ·   q quit".to_owned()
+            },
+        )
+    } else {
+        (
+            "[ ENTER ] Scan my computer",
+            if width < 60 {
+                "d details   ·   ? help   ·   q quit".to_owned()
+            } else {
+                "i check with AI   ·   m AI settings   ·   d details   ·   ? help   ·   q quit"
+                    .to_owned()
+            },
+        )
+    };
+    let hint = if running {
+        hint
+    } else {
+        with_recheck(&hint, recheck)
+    };
+    let hint = if !running && scanned && app.opencode_maintenance_available() {
+        format!("{hint} · o OpenCode")
+    } else {
+        hint
+    };
+    action_footer(frame, chunks[2], action, &hint);
+}
+
+/// Offer `t check again` ahead of the existing hint when a recheck is useful.
+fn with_recheck(hint: &str, recheck: bool) -> String {
+    if !recheck {
+        return hint.to_owned();
+    }
+    if let Some((head, tail)) = hint.split_once("   ·   ") {
+        return format!("t check again   ·   {head}   ·   {tail}");
+    }
+    if let Some((head, tail)) = hint.split_once(" · ") {
+        return format!("t check again · {head} · {tail}");
+    }
+    format!("t check again · {hint}")
+}
+
+fn overview_status(
+    app: &App,
+    row: &CategoryRow,
+    scanned: bool,
+    width: usize,
+) -> (String, ratatui::style::Color) {
+    // A specific `OpenCode` safety condition outranks the scan placeholder:
+    // it is already known before anything is scanned, and it is what blocks
+    // cleanup. Both helpers answer only when a probe actually produced a
+    // verdict, so an unchecked database still reads "Not scanned". The
+    // "not included in this version" notice still waits for a scan, exactly
+    // as before, so an unscanned row keeps its ordinary placeholder.
+    if row.name == "OpenCode" {
+        let status = app.opencode_status();
+        let width = u16::try_from(width).unwrap_or(u16::MAX);
+        if let Some(label) = opencode_attention_label(status, width)
+            && (scanned || status.blocked().is_some())
+        {
+            return label;
+        }
+        if let Some(label) = opencode_clear_label(status, width) {
+            return label;
+        }
+    }
+    if !scanned {
+        return ("Not scanned".to_owned(), theme::MUTED);
+    }
+    if row.has_safe() {
+        if width < 50 {
+            ("Safe to clean".to_owned(), theme::GREEN)
+        } else {
+            (
+                format!(
+                    "Safe to clean · {}",
+                    super::guided::format_size(row.safe_bytes)
+                ),
+                theme::GREEN,
+            )
+        }
+    } else if row.needs_attention() {
+        attention_label(app, row, u16::try_from(width).unwrap_or(u16::MAX))
+    } else {
+        ("No cleanup found".to_owned(), theme::MUTED)
+    }
+}
+
+fn checking_phrase(count: usize) -> String {
+    if count == 1 {
+        "1 item needs safety check".to_owned()
+    } else {
+        format!("{} items need checking", super::guided::format_count(count))
+    }
+}
+
+/// The specific condition that keeps the `OpenCode` database from being safe.
+///
+/// Returns `None` only when the full safety probe proved the database safe,
+/// or when the feature or database is simply not present.
+fn opencode_attention_label(
+    status: crate::tui::app::OpenCodeStatus,
+    width: u16,
+) -> Option<(String, ratatui::style::Color)> {
+    if !status.supported {
+        return Some((
+            "This feature is not included in this version".to_owned(),
+            theme::MUTED,
+        ));
+    }
+    if !status.available {
+        return None;
+    }
+    let blocked = status.blocked()?;
+    let color = if blocked == crate::tui::app::OpenCodeBlocked::Unverified {
+        theme::MUTED
+    } else {
+        theme::AMBER
+    };
+    Some((blocked.label(width >= 60).to_owned(), color))
+}
+
+/// Positive `OpenCode` verdict: a finished probe that found nothing blocking.
+///
+/// Deliberately not green — `OpenCode` data stays protected, so "closed" must
+/// never read as "safe to clean".
+fn opencode_clear_label(
+    status: crate::tui::app::OpenCodeStatus,
+    width: u16,
+) -> Option<(String, ratatui::style::Color)> {
+    if !status.supported || !status.available || !status.is_proven_safe() {
+        return None;
+    }
+    Some((
+        if width >= 60 {
+            "Fully closed"
+        } else {
+            "Closed"
+        }
+        .to_owned(),
+        theme::MUTED,
+    ))
+}
+
+fn attention_label(app: &App, row: &CategoryRow, width: u16) -> (String, ratatui::style::Color) {
+    if row.name == "OpenCode"
+        && let Some(label) = opencode_attention_label(app.opencode_status(), width)
+    {
+        return label;
+    }
+    if row.review_items > 0 {
+        if width < 60 {
+            ("Checking".to_owned(), theme::AMBER)
+        } else {
+            (checking_phrase(row.review_items), theme::AMBER)
+        }
+    } else if row.protected_items > 0 {
+        ("Kept safe".to_owned(), theme::MUTED)
+    } else {
+        ("Size not verified".to_owned(), theme::MUTED)
+    }
+}
+
+fn rule_line(width: u16) -> Line<'static> {
+    Line::from(Span::styled(
+        "─".repeat(usize::from(width)),
+        Style::default().fg(theme::BORDER),
+    ))
+}
+
+fn list_name_width(width: u16) -> usize {
+    if width >= 120 {
+        36
+    } else if width >= 80 {
+        28
+    } else if width < 60 {
+        14
+    } else {
+        24
+    }
+}
+
+fn why_explanation(name: &str) -> &'static str {
+    match name {
+        "npm / Node.js" => {
+            "These are downloaded npm packages and rebuildable Node.js build output. npm and the project can recreate them."
+        }
+        "Python caches" => {
+            "These are pip downloads and Python caches. They are recreated when packages are installed again."
+        }
+        "Temporary files" => {
+            "These are temporary files and app caches. Applications recreate them as needed."
+        }
+        "OpenCode" => {
+            "This is OpenCode cache and app data. Sessions, prompts and settings are kept safe."
+        }
+        "Claude Code" => {
+            "Only verified regenerable Claude Code cache can be cleaned. Session history (JSONL), projects, credentials and settings are user data and stay kept safe."
+        }
+        _ => "Other verified cleanup items. Unknown files are kept safe.",
+    }
+}
+
+fn opencode_message(status: crate::tui::app::OpenCodeStatus) -> &'static str {
+    use crate::tui::app::OpenCodeProbe;
+    if !status.supported {
+        return "SQLite maintenance is not available in this build.";
+    }
+    if !status.available {
+        return "The OpenCode database was not found.";
+    }
+    // An unchecked database must not be described as free: only a finished
+    // probe may claim anything about OpenCode's state.
+    match status.probe {
+        OpenCodeProbe::Unchecked => "No safety check has run for this database yet.",
+        OpenCodeProbe::Running => crate::tui::app::OpenCodeBlocked::Checking.message(),
+        OpenCodeProbe::Checked(Some(blocked)) => blocked.message(),
+        OpenCodeProbe::Checked(None) => {
+            "OpenCode is not running. Database maintenance is available in the Advanced SQLite view."
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)] // one plain-language explanation
+fn render_why(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let width = area.width;
+    let empty = super::cleanup_summary::CleanupSummary::default();
+    let summary = app.cleanup_summary();
+    let rows = category_rows(summary.as_ref().unwrap_or(&empty));
+    let index = app.review_cursor().min(rows.len().saturating_sub(1));
+    let row = &rows[index];
+    let mut body: Vec<Line<'static>> = vec![
+        Line::from(Span::styled(
+            "WHY IS THIS HERE?",
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            row.name,
+            Style::default()
+                .fg(theme::TEXT)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ];
+    let (status, color) = if row.has_safe() {
+        ("Safe to clean".to_owned(), theme::GREEN)
+    } else if row.needs_attention() {
+        attention_label(app, row, width)
+    } else {
+        ("No cleanup found".to_owned(), theme::MUTED)
+    };
+    let size = if row.has_safe() {
+        format!(" · {}", super::guided::format_size(row.safe_bytes))
+    } else {
+        String::new()
+    };
+    body.push(Line::from(Span::styled(
+        format!("{status}{size}"),
+        Style::default().fg(color),
+    )));
+    body.push(Line::from(""));
+    for line in wrap_words(why_explanation(row.name), usize::from(width)) {
+        body.push(Line::from(Span::styled(
+            line,
+            Style::default().fg(theme::TEXT),
+        )));
+    }
+    body.push(Line::from(""));
+    if row.has_safe() {
+        body.push(Line::from(Span::styled(
+            "What happens if I remove them?",
+            Style::default().fg(theme::MUTED),
+        )));
         for line in wrap_words(
-            "Nothing changes until you review and approve.",
-            usize::from(area.width),
+            "Files move to safety storage. You can restore them later. Nothing is permanently deleted.",
+            usize::from(width),
         ) {
             body.push(Line::from(Span::styled(
                 line,
                 Style::default().fg(theme::MUTED),
             )));
         }
-    }
-
-    let (held_count, held_bytes) = app.held_summary();
-    if held_count > 0 {
-        body.push(Line::from(""));
-        for line in wrap_words(
-            &format!(
-                "{} item(s) in the holding area ({}). Press r to put them back.",
-                super::guided::format_count(held_count),
-                super::guided::format_size(held_bytes)
-            ),
-            usize::from(area.width),
-        ) {
-            body.push(Line::from(Span::styled(
-                line,
-                Style::default().fg(theme::TEXT),
-            )));
-        }
-    }
-
-    render_body(frame, body, chunks[2]);
-    if app.discovery().status().is_running() || app.status().is_running() {
-        action_footer(
-            frame,
-            chunks[3],
-            "Checking…",
-            "This only checks   ·   ? help   ·   q quit",
-        );
-    } else {
-        action_footer(
-            frame,
-            chunks[3],
-            "[ ENTER ] Check my disk",
-            "d details   ·   ? help   ·   q quit",
-        );
-    }
-}
-
-fn summary_status(group: &GroupSummary) -> (String, ratatui::style::Color) {
-    let left = group.review_items.saturating_add(group.protected_items);
-    let color = if group.safe_items > 0 && left == 0 {
-        theme::GREEN
-    } else if group.safe_items > 0 {
-        theme::TEXT
-    } else {
-        theme::BLUE_GREY
-    };
-    (super::guided::guided_status(group.safe_items, left), color)
-}
-
-#[allow(clippy::too_many_lines)] // one fixed-width table
-fn summary_table(
-    summary: &super::cleanup_summary::CleanupSummary,
-    width: u16,
-    available: u16,
-    terminal_height: u16,
-    glyphs: super::guided::BarGlyphs,
-) -> Vec<Line<'static>> {
-    let width_usize = usize::from(width);
-    let nonzero = summary
-        .groups
-        .iter()
-        .filter(|group| group.safe_bytes > 0)
-        .count();
-    let show_share = nonzero >= 2 && width >= 76;
-    let narrow = width < 60;
-    let category_w = 16_usize;
-    let disk_w = 9_usize;
-    let share_w = if show_share { 18_usize } else { 0 };
-    let gaps = 2 + usize::from(show_share);
-    let status_w = width_usize
-        .saturating_sub(category_w + disk_w + share_w + gaps)
-        .max(8);
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let header_rows: usize = if narrow { 0 } else { 2 };
-    if !narrow {
-        let header = if show_share {
-            format!(
-                "{:<category_w$} {:<status_w$} {:>disk_w$} {:>share_w$}",
-                "CATEGORY", "STATUS", "ON DISK", "SHARE"
-            )
-        } else {
-            format!(
-                "{:<category_w$} {:<status_w$} {:>disk_w$}",
-                "CATEGORY", "STATUS", "ON DISK"
-            )
-        };
-        lines.push(Line::from(Span::styled(
-            header,
-            Style::default()
-                .fg(theme::MUTED)
-                .add_modifier(Modifier::BOLD),
-        )));
-        let rule = if glyphs.safe.is_ascii() {
-            "-".repeat(width_usize)
-        } else {
-            "─".repeat(width_usize)
-        };
-        lines.push(Line::from(Span::styled(
-            rule,
-            Style::default().fg(theme::BORDER),
-        )));
-    }
-
-    let show_description = terminal_height >= 34 && usize::from(available) > header_rows;
-    let per_group = if show_description { 2_u16 } else { 1 };
-    let room = available.saturating_sub(u16::try_from(header_rows).unwrap_or(0));
-    let mut max_groups = usize::from(room / per_group);
-    if summary.groups.len() > max_groups && max_groups > 0 {
-        max_groups = max_groups.saturating_sub(1);
-    }
-    let shown = summary.groups.len().min(max_groups);
-    for group in summary.groups.iter().take(shown) {
-        let size = if group.safe_bytes > 0 {
-            super::guided::format_size(group.safe_bytes)
-        } else if glyphs.safe.is_ascii() {
-            "-".to_owned()
-        } else {
-            "—".to_owned()
-        };
-        if narrow {
-            let name_w = width_usize.saturating_sub(disk_w);
-            lines.push(Line::from(format!(
-                "{:<name_w$}{size:>disk_w$}",
-                truncate_chars(group.group.name(), name_w)
-            )));
-            continue;
-        }
-        let (status, color) = summary_status(group);
-        let status = if glyphs.safe.is_ascii() {
-            status.replace('·', "|")
-        } else {
-            status
-        };
-        let status = truncate_chars(&status, status_w);
-        let mut spans = vec![
-            Span::styled(
-                format!(
-                    "{:<category_w$}",
-                    truncate_chars(group.group.name(), category_w)
-                ),
-                Style::default().fg(theme::TEXT),
-            ),
-            Span::raw(" "),
-            Span::styled(format!("{status:<status_w$}"), Style::default().fg(color)),
-            Span::raw(" "),
-            Span::styled(
-                format!("{size:>disk_w$}"),
-                Style::default().fg(if group.safe_bytes > 0 {
-                    theme::TEXT
-                } else {
-                    theme::MUTED
-                }),
-            ),
-        ];
-        if show_share {
-            spans.push(Span::raw(" "));
-            if group.safe_bytes > 0 && summary.safe_bytes > 0 {
-                let cells = u16::try_from(share_w).unwrap_or(u16::MAX);
-                let filled = super::bars::filled(cells, group.safe_bytes, summary.safe_bytes)
-                    .max(1)
-                    .min(cells);
-                spans.push(Span::styled(
-                    std::iter::repeat_n(glyphs.safe, usize::from(filled)).collect::<String>(),
-                    Style::default().fg(theme::GREEN),
-                ));
-                if filled < cells {
-                    spans.push(Span::raw(" ".repeat(usize::from(cells - filled))));
-                }
+    } else if row.needs_attention() {
+        body.push(Line::from(Span::styled(
+            if row.review_items > 0 {
+                "Needs safety check: CleanForge needs more evidence before removing this."
             } else {
-                spans.push(Span::raw(" ".repeat(share_w)));
+                "Keep safe: removing this could break an app or project."
+            },
+            Style::default().fg(theme::AMBER),
+        )));
+    }
+    if row.review_items > 0 {
+        body.push(Line::from(""));
+        let approved = app.row_review_approved(index);
+        body.push(Line::from(Span::styled(
+            format!(
+                "Needs review: {} ({})",
+                super::guided::format_count(row.review_items),
+                super::guided::format_size(row.review_bytes)
+            ),
+            Style::default().fg(theme::AMBER),
+        )));
+        body.push(Line::from(Span::styled(
+            if approved {
+                "Approved by you for cleanup review. Press x to undo; \
+                 confirmation still required before anything moves."
+            } else {
+                "Pressing x approves these items for cleanup review only. \
+                 Protected items are never included."
+            },
+            Style::default().fg(theme::MUTED),
+        )));
+    }
+    if row.name == "OpenCode" {
+        body.push(Line::from(""));
+        {
+            let line = opencode_message(app.opencode_status());
+            for wrapped in wrap_words(line, usize::from(width)) {
+                body.push(Line::from(Span::styled(
+                    wrapped,
+                    Style::default().fg(theme::MUTED),
+                )));
             }
         }
-        lines.push(Line::from(spans));
-        if show_description {
-            lines.push(Line::from(Span::styled(
+        if let Some(size) = app.opencode_status().size {
+            body.push(Line::from(Span::styled(
                 format!(
-                    "  {}",
-                    truncate_chars(group.group.explanation(), width_usize.saturating_sub(2))
+                    "Database size: {} — not counted as recoverable space.",
+                    super::guided::format_size(size)
                 ),
                 Style::default().fg(theme::MUTED),
             )));
         }
-    }
-    if summary.groups.len() > shown && lines.len() < usize::from(available) {
-        let marker = if glyphs.safe.is_ascii() { "..." } else { "…" };
-        let remaining = summary.groups.len() - shown;
-        let text = if width < 60 {
-            format!("{marker} {remaining} more - press d")
-        } else {
-            format!("{marker} {remaining} more categories - press d for details")
-        };
-        lines.push(Line::from(Span::styled(
-            truncate_chars(&text, width_usize),
-            Style::default().fg(theme::MUTED),
-        )));
-    }
-    lines
-}
-
-#[allow(clippy::too_many_lines)] // one shared summary layout
-fn render_summary_view(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let width = area.width;
-    let glyphs = super::guided::BarGlyphs::current();
-    let summary = app.cleanup_summary();
-    let usage = current_disk(app);
-    let (safe_items, left_items) = summary.as_ref().map_or((0, 0), |summary| {
-        (
-            summary.safe_items,
-            summary.review_items.saturating_add(summary.protected_items),
-        )
-    });
-    let safe_bytes = summary.as_ref().map_or(0, |summary| summary.safe_bytes);
-    let headline_lines = wrap_words(&super::guided::headline(safe_bytes), usize::from(width));
-    let (disk_bar, tiny) = match (&summary, usage) {
-        (Some(summary), Some(usage)) => {
-            let (bar, tiny) = summary_disk_bar(summary, usage, width, glyphs);
-            (Some(bar), tiny)
-        }
-        _ => (None, false),
-    };
-    let footer_height = 2_u16;
-    let mut show_legend = width >= 60 && area.height >= 20;
-    let mut blank = area.height >= 20;
-    loop {
-        let legend_rows = if show_legend {
-            4 + usize::from(tiny)
-        } else {
-            0
-        };
-        let header_height = headline_lines.len() + 3 + legend_rows + usize::from(blank);
-        if u16::try_from(header_height).unwrap_or(u16::MAX) + footer_height < area.height {
-            break;
-        }
-        if blank {
-            blank = false;
-        } else if show_legend {
-            show_legend = false;
-        } else {
-            break;
-        }
-    }
-    let legend_rows = if show_legend {
-        4 + usize::from(tiny)
-    } else {
-        0
-    };
-    let header_height = headline_lines.len() + 3 + legend_rows + usize::from(blank);
-    let chunks = Layout::vertical([
-        Constraint::Length(u16::try_from(header_height).unwrap_or(u16::MAX)),
-        Constraint::Min(1),
-        Constraint::Length(footer_height),
-    ])
-    .split(area);
-
-    let mut header: Vec<Line<'static>> = headline_lines
-        .iter()
-        .map(|line| {
-            Line::from(Span::styled(
-                line.clone(),
-                Style::default()
-                    .fg(theme::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            ))
-        })
-        .collect();
-    header.push(Line::from(Span::styled(
-        super::guided::counts_line(safe_items, left_items),
-        Style::default().fg(theme::MUTED),
-    )));
-    header.push(disk_text_line(usage));
-    match disk_bar {
-        Some(bar) => header.push(bar),
-        None => header.push(Line::from("")),
-    }
-    if let (Some(summary), true) = (&summary, show_legend) {
-        header.extend(summary_legend(summary, usage, width, glyphs));
-        if tiny {
-            header.push(Line::from(Span::styled(
-                "Some tiny segments are too small to show separately.",
-                Style::default().fg(theme::MUTED),
+        // Exact probe diagnostics stay here, out of the short status labels.
+        let reasons = app.opencode_reasons();
+        if !reasons.is_empty() {
+            body.push(Line::from(""));
+            body.push(Line::from(Span::styled(
+                "DETAILS",
+                Style::default().fg(theme::ACCENT),
             )));
+            for reason in reasons {
+                for wrapped in wrap_words(&format!("· {reason}"), usize::from(width)) {
+                    body.push(Line::from(Span::styled(
+                        wrapped,
+                        Style::default().fg(theme::MUTED),
+                    )));
+                }
+            }
         }
     }
-    if blank {
-        header.push(Line::from(""));
-    }
-    frame.render_widget(Paragraph::new(header), chunks[0]);
-
-    let confirming = app.plan().is_confirming();
-    let planning = app.plan().status().is_running();
-    let executing = app.plan().is_executing();
-    let mut body: Vec<Line<'static>> = Vec::new();
-    if app.plan().error().is_some() {
+    if let Some(notice) = app.notice() {
+        body.push(Line::from(""));
         body.push(Line::from(Span::styled(
-            "Cleanup could not continue.",
+            notice.to_owned(),
             Style::default().fg(theme::AMBER),
         )));
-        for line in wrap_words(super::guided::CLEANUP_FAILED, usize::from(width)) {
+    }
+    body.push(Line::from(""));
+    render_body(frame, body, area_with_footer(area));
+    let recheck = row.name == "OpenCode" && app.opencode_status().available;
+    let is_opencode = row.name == "OpenCode" && app.opencode_maintenance_available();
+    let hint = match (width < 60, recheck, is_opencode) {
+        (true, true, _) => "j/k · x review · t check · enter · ? help",
+        (true, false, true) => "j/k · x review · o opencode · ? help",
+        (true, false, false) => "j/k · x review · enter · ? help",
+        (false, true, _) => "j/k switch   ·   x approve review   ·   t check again   ·   ? help",
+        (false, false, true) => {
+            "j/k switch category   ·   x approve review   ·   o OpenCode   ·   ? help"
+        }
+        (false, false, false) => "j/k switch category   ·   x approve review   ·   ? help",
+    };
+    let action = if is_opencode {
+        "[ ENTER ] Open OpenCode   [ ESC ] Back"
+    } else if row.has_safe() || row.review_items > 0 {
+        "[ ENTER ] Review & clean   [ ESC ] Back"
+    } else {
+        "[ ESC ] Back"
+    };
+    action_footer(frame, footer_rect(area), action, hint);
+}
+
+#[cfg(not(all(target_os = "linux", feature = "sqlite")))]
+fn render_opencode_unavailable(frame: &mut Frame<'_>, area: Rect) {
+    let body = vec![
+        Line::from(Span::styled(
+            "OPENCODE CLEANUP",
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "This feature is not included in this version.",
+            Style::default().fg(theme::TEXT),
+        )),
+        Line::from(Span::styled(
+            "Rebuild with SQLite support to clean OpenCode conversations.",
+            Style::default().fg(theme::MUTED),
+        )),
+    ];
+    render_body(frame, body, area_with_footer(area));
+    action_footer(
+        frame,
+        footer_rect(area),
+        "[ ENTER ] Back to overview",
+        "? help",
+    );
+}
+
+#[cfg(all(target_os = "linux", feature = "sqlite"))]
+fn last_active(timestamp_ms: i64) -> String {
+    if timestamp_ms <= 0 {
+        return "unknown".to_owned();
+    }
+    let now = i64::try_from(crate::time::now_unix_millis()).unwrap_or(i64::MAX);
+    let days = now.saturating_sub(timestamp_ms) / 86_400_000;
+    match days {
+        0 => "today".to_owned(),
+        1 => "yesterday".to_owned(),
+        days if days < 30 => format!("{days} days ago"),
+        _ => format!("{} months ago", days / 30),
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "sqlite"))]
+#[cfg(all(target_os = "linux", feature = "sqlite"))]
+#[allow(clippy::too_many_lines)] // one guided OpenCode layout
+fn render_opencode(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let state = app.opencode();
+    let mut body: Vec<Line<'static>> = vec![Line::from(Span::styled(
+        "OPENCODE CLEANUP",
+        Style::default()
+            .fg(theme::ACCENT)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    match state.phase() {
+        crate::tui::opencode::Phase::Checking => {
+            body.push(Line::from(""));
             body.push(Line::from(Span::styled(
-                line,
+                "Checking whether OpenCode is fully closed…",
+                Style::default().fg(theme::TEXT),
+            )));
+            body.push(Line::from(Span::styled(
+                "This also checks for background processes, open files and database locks.",
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+        crate::tui::opencode::Phase::Blocked(access) => {
+            body.push(Line::from(""));
+            if let Some(notice) = state.notice() {
+                body.push(Line::from(Span::styled(
+                    notice.to_owned(),
+                    Style::default().fg(theme::GREEN),
+                )));
+            }
+            if let Some(analysis) = state.analysis()
+                && (analysis.freelist_bytes > 0 || analysis.sessions_total > 0)
+            {
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "Measured anyway: database {} · freelist {} · {} sessions (kept safe)",
+                        super::guided::format_size(analysis.database_bytes),
+                        super::guided::format_size(analysis.freelist_bytes),
+                        super::guided::format_count(analysis.sessions_total)
+                    ),
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+            if access.incomplete {
+                body.push(Line::from(Span::styled(
+                    "CleanForge cannot verify that OpenCode is closed.",
+                    Style::default().fg(theme::AMBER),
+                )));
+                body.push(Line::from(Span::styled(
+                    "Cleanup cannot continue safely. Close OpenCode completely and try again.",
+                    Style::default().fg(theme::MUTED),
+                )));
+            } else if access.active && !access.processes.is_empty() {
+                body.push(Line::from(Span::styled(
+                    "OpenCode is using this database.",
+                    Style::default().fg(theme::AMBER),
+                )));
+                body.push(Line::from(Span::styled(
+                    "OpenCode must close before database maintenance. \
+                     CleanForge can close it for you — nothing is deleted.",
+                    Style::default().fg(theme::TEXT),
+                )));
+                for target in state.shutdown_targets().iter().take(4) {
+                    let display_name = target.exe.as_deref().map_or_else(
+                        || target.name.clone(),
+                        |exe| {
+                            exe.rsplit('/')
+                                .next()
+                                .unwrap_or(exe)
+                                .trim_end_matches(" (deleted)")
+                                .to_owned()
+                        },
+                    );
+                    body.push(Line::from(Span::styled(
+                        format!(
+                            "· {} (process {}) — holding the database open",
+                            display_name, target.pid
+                        ),
+                        Style::default().fg(theme::MUTED),
+                    )));
+                }
+                if state.shutdown_running() {
+                    body.push(Line::from(Span::styled(
+                        "Closing OpenCode…",
+                        Style::default().fg(theme::TEXT),
+                    )));
+                } else if let Some(force) = state.shutdown_confirm() {
+                    body.push(Line::from(""));
+                    if force {
+                        body.push(Line::from(Span::styled(
+                            "Force stop OpenCode?",
+                            Style::default().fg(theme::RED).add_modifier(Modifier::BOLD),
+                        )));
+                        body.push(Line::from(Span::styled(
+                            "Force stopping can interrupt ongoing work. SQLite may \
+                             need recovery and uncommitted work could be lost.",
+                            Style::default().fg(theme::AMBER),
+                        )));
+                    } else {
+                        body.push(Line::from(Span::styled(
+                            "Close OpenCode safely?",
+                            Style::default()
+                                .fg(theme::TEXT)
+                                .add_modifier(Modifier::BOLD),
+                        )));
+                        body.push(Line::from(Span::styled(
+                            "CleanForge will ask OpenCode to close, wait a few \
+                             seconds, then re-check the database.",
+                            Style::default().fg(theme::MUTED),
+                        )));
+                    }
+                }
+                if let Some(message) = state.shutdown_message() {
+                    body.push(Line::from(Span::styled(
+                        message.to_owned(),
+                        Style::default().fg(theme::AMBER),
+                    )));
+                }
+            } else if access.active {
+                body.push(Line::from(Span::styled(
+                    "OpenCode's database is still open or locked.",
+                    Style::default().fg(theme::AMBER),
+                )));
+                body.push(Line::from(Span::styled(
+                    "Wait a moment after closing OpenCode, then check again.",
+                    Style::default().fg(theme::MUTED),
+                )));
+            } else if access.journal_present {
+                body.push(Line::from(Span::styled(
+                    "The database still has an unfinished change.",
+                    Style::default().fg(theme::AMBER),
+                )));
+                body.push(Line::from(Span::styled(
+                    "Close OpenCode, wait, then check again.",
+                    Style::default().fg(theme::MUTED),
+                )));
+            } else {
+                body.push(Line::from(Span::styled(
+                    "Cleanup is not safe right now.",
+                    Style::default().fg(theme::AMBER),
+                )));
+                body.push(Line::from(Span::styled(
+                    "Close OpenCode completely, then check again.",
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+            body.push(Line::from(""));
+            body.push(Line::from(Span::styled(
+                "Your data has not been changed.",
                 Style::default().fg(theme::TEXT),
             )));
         }
-    } else if confirming {
-        if let Some((count, primary, allocated, names)) = plan_scope(app) {
-            body.push(Line::from(Span::styled(
-                format!("MOVE {} ITEM(S)?", super::guided::format_count(count)),
-                Style::default()
-                    .fg(theme::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            )));
+        crate::tui::opencode::Phase::Projects => {
+            if let Some(notice) = state.notice() {
+                body.push(Line::from(Span::styled(
+                    notice.to_owned(),
+                    Style::default().fg(theme::GREEN),
+                )));
+            }
+            if let Some(analysis) = state.analysis() {
+                body.push(Line::from(Span::styled(
+                    "Choose which projects to clean.",
+                    Style::default().fg(theme::MUTED),
+                )));
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "Database {} · Freelist {} ready to reclaim · {} sessions",
+                        super::guided::format_size(analysis.database_bytes),
+                        super::guided::format_size(analysis.freelist_bytes),
+                        super::guided::format_count(analysis.sessions_total)
+                    ),
+                    Style::default().fg(theme::MUTED),
+                )));
+                body.push(Line::from(""));
+                for (index, project) in analysis.projects.iter().enumerate().take(6) {
+                    let selected = project
+                        .sessions
+                        .iter()
+                        .filter(|session| session.eligible)
+                        .all(|session| state.selected().contains(&session.id))
+                        && project.eligible_sessions > 0;
+                    let mark = if selected { "[x]" } else { "[ ]" };
+                    let cursor = if index == state.project_cursor() {
+                        ">"
+                    } else {
+                        " "
+                    };
+                    body.push(Line::from(vec![
+                        Span::styled(
+                            format!("{cursor} {mark} "),
+                            Style::default().fg(if index == state.project_cursor() {
+                                theme::ACCENT
+                            } else {
+                                theme::TEXT
+                            }),
+                        ),
+                        Span::styled(
+                            truncate_chars(&project.name, 30),
+                            Style::default().fg(theme::TEXT),
+                        ),
+                    ]));
+                    body.push(Line::from(Span::styled(
+                        format!(
+                            "    {} conversation(s) · Potential space recovery: {}",
+                            super::guided::format_count(project.sessions.len()),
+                            super::guided::format_size(project.potential_bytes)
+                        ),
+                        Style::default().fg(theme::MUTED),
+                    )));
+                    let blocked = project
+                        .sessions
+                        .iter()
+                        .filter(|session| !session.eligible)
+                        .count();
+                    if blocked > 0 {
+                        body.push(Line::from(Span::styled(
+                            format!(
+                                "    {} need a safety check",
+                                super::guided::format_count(blocked)
+                            ),
+                            Style::default().fg(theme::AMBER),
+                        )));
+                    }
+                }
+                body.push(Line::from(""));
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "Selected potential recovery: {}",
+                        super::guided::format_size(state.selected_bytes())
+                    ),
+                    Style::default()
+                        .fg(theme::GREEN)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+        }
+        crate::tui::opencode::Phase::Sessions(project_index) => {
+            if let Some(project) = state
+                .analysis()
+                .and_then(|analysis| analysis.projects.get(*project_index))
+            {
+                body.push(Line::from(Span::styled(
+                    project.name.clone(),
+                    Style::default().fg(theme::TEXT),
+                )));
+                body.push(Line::from(Span::styled(
+                    "Select individual conversations. Ineligible ones are kept safe.",
+                    Style::default().fg(theme::MUTED),
+                )));
+                body.push(Line::from(""));
+                let visible = usize::from(area.height.saturating_sub(10)).max(1);
+                let cursor = state.session_cursor();
+                let offset = cursor.saturating_sub(visible.saturating_sub(1));
+                for (index, session) in project
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(visible)
+                {
+                    let check = if state.selected().contains(&session.id) {
+                        "[x]"
+                    } else {
+                        "[ ]"
+                    };
+                    let marker = if index == cursor { ">" } else { " " };
+                    let title = truncate_chars(&session.title, 40);
+                    body.push(Line::from(Span::styled(
+                        format!(
+                            "{marker} {check} {title:<40} {}",
+                            super::guided::format_size(session.potential_bytes)
+                        ),
+                        Style::default().fg(if session.eligible {
+                            theme::TEXT
+                        } else {
+                            theme::MUTED
+                        }),
+                    )));
+                    let detail = if session.eligible {
+                        let children = if session.child_ids.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " · includes {} child conversation(s)",
+                                super::guided::format_count(session.child_ids.len())
+                            )
+                        };
+                        format!(
+                            "    Last active: {}{children}",
+                            last_active(session.last_activity_unix_ms)
+                        )
+                    } else {
+                        "    Needs safety check — referenced by another record".to_owned()
+                    };
+                    body.push(Line::from(Span::styled(
+                        detail,
+                        Style::default().fg(theme::MUTED),
+                    )));
+                }
+                body.push(Line::from(""));
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "Selected potential recovery: {}",
+                        super::guided::format_size(state.selected_bytes())
+                    ),
+                    Style::default().fg(theme::GREEN),
+                )));
+            }
+        }
+        crate::tui::opencode::Phase::Review => {
+            let count = state.selected().len();
+            body.push(Line::from(""));
             body.push(Line::from(Span::styled(
                 format!(
-                    "{} ({})",
-                    super::guided::format_size(primary),
-                    if allocated.is_some() {
-                        "on disk"
-                    } else {
-                        "on disk (estimated)"
-                    }
+                    "You selected {} conversation(s).",
+                    super::guided::format_count(count)
                 ),
                 Style::default().fg(theme::TEXT),
             )));
+            body.push(Line::from(Span::styled(
+                format!(
+                    "Potential space recovery: {}",
+                    super::guided::format_size(state.selected_bytes())
+                ),
+                Style::default().fg(theme::GREEN),
+            )));
+            let child_count = state.selected_child_count();
+            if child_count > 0 {
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "Includes {} child conversation(s) · {} — OpenCode removes them with their parent.",
+                        super::guided::format_count(child_count),
+                        super::guided::format_size(state.selected_child_bytes())
+                    ),
+                    Style::default().fg(theme::TEXT),
+                )));
+            }
+            if count == 0 && state.vacuum() {
+                body.push(Line::from(Span::styled(
+                    "Database optimisation only — no sessions will be removed.",
+                    Style::default().fg(theme::TEXT),
+                )));
+                if let Some(analysis) = state.analysis()
+                    && analysis.freelist_bytes > 0
+                {
+                    body.push(Line::from(Span::styled(
+                        format!(
+                            "Freelist ready to reclaim: {}",
+                            super::guided::format_size(analysis.freelist_bytes)
+                        ),
+                        Style::default().fg(theme::MUTED),
+                    )));
+                }
+            }
             body.push(Line::from(""));
+            body.push(Line::from(Span::styled(
+                "A safety backup will be created first.",
+                Style::default().fg(theme::MUTED),
+            )));
+            if let Some(warning) = state.backup_warning() {
+                body.push(Line::from(Span::styled(
+                    warning.to_owned(),
+                    Style::default().fg(theme::AMBER),
+                )));
+            }
+            body.push(Line::from(Span::styled(
+                "Selected conversation data will be permanently removed from the OpenCode database.",
+                Style::default().fg(theme::TEXT),
+            )));
+            body.push(Line::from(Span::styled(
+                "This cannot be undone using CleanForge.",
+                Style::default().fg(theme::AMBER),
+            )));
+            body.push(Line::from(""));
+            body.push(Line::from(Span::styled(
+                format!(
+                    "Optimize database after cleanup: {} (press v)",
+                    if state.vacuum() { "on" } else { "off" }
+                ),
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+        crate::tui::opencode::Phase::Cleaning => {
+            body.push(Line::from(""));
+            body.push(Line::from(Span::styled(
+                "Creating the safety backup and cleaning selected conversations…",
+                Style::default().fg(theme::TEXT),
+            )));
+            body.push(Line::from(Span::styled(
+                "Please wait. Do not close CleanForge.",
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+        crate::tui::opencode::Phase::Result(outcome) => {
+            body.push(Line::from(""));
+            body.push(Line::from(Span::styled(
+                if outcome.completed {
+                    "CLEANUP COMPLETE"
+                } else {
+                    "CLEANUP NEEDS A LOOK"
+                },
+                Style::default()
+                    .fg(if outcome.completed {
+                        theme::GREEN
+                    } else {
+                        theme::AMBER
+                    })
+                    .add_modifier(Modifier::BOLD),
+            )));
+            body.push(Line::from(""));
+            body.push(Line::from(Span::styled(
+                format!(
+                    "Conversations removed: {}",
+                    super::guided::format_count(
+                        outcome
+                            .deleted_rows
+                            .iter()
+                            .find(|(table, _)| table == "session_v2")
+                            .map_or(0, |(_, rows)| usize::try_from(*rows).unwrap_or(usize::MAX))
+                    )
+                ),
+                Style::default().fg(theme::TEXT),
+            )));
+            body.push(Line::from(Span::styled(
+                format!(
+                    "Data removed from database: {}",
+                    super::guided::format_size(outcome.database_reduction_bytes)
+                ),
+                Style::default().fg(theme::TEXT),
+            )));
+            let recovered = match outcome.free_space_delta_bytes.cmp(&0) {
+                std::cmp::Ordering::Greater => format!(
+                    "Actual storage recovered: {}",
+                    super::guided::format_size(
+                        u64::try_from(outcome.free_space_delta_bytes).unwrap_or(0)
+                    )
+                ),
+                std::cmp::Ordering::Less => format!(
+                    "Free space decreased by {} (measured)",
+                    super::guided::format_size(outcome.free_space_delta_bytes.unsigned_abs())
+                ),
+                std::cmp::Ordering::Equal => {
+                    "Actual storage recovered: 0 B (no measurable change)".to_owned()
+                }
+            };
+            body.push(Line::from(Span::styled(
+                recovered,
+                Style::default().fg(theme::MUTED),
+            )));
             for line in wrap_words(
-                "Nothing is deleted. Items move to the holding area and can be put back.",
-                usize::from(width),
+                &format!("Backup kept: {}", outcome.backup.path),
+                usize::from(area.width),
             ) {
                 body.push(Line::from(Span::styled(
                     line,
                     Style::default().fg(theme::MUTED),
                 )));
             }
-            if !names.is_empty() {
-                for line in wrap_words(
-                    &format!("Includes: {}", names.join(", ")),
-                    usize::from(width),
-                ) {
-                    body.push(Line::from(Span::styled(
-                        line,
-                        Style::default().fg(theme::MUTED),
-                    )));
-                }
-            }
-            if app.plan().excluded() > 0 {
-                body.push(Line::from(Span::styled(
-                    format!(
-                        "{} item(s) were left alone for safety.",
-                        super::guided::format_count(app.plan().excluded())
-                    ),
-                    Style::default().fg(theme::BLUE_GREY),
-                )));
-            }
+            body.push(Line::from(Span::styled(
+                format!(
+                    "Backup size: {} — restore manually while OpenCode is closed if needed.",
+                    super::guided::format_size(outcome.backup.bytes)
+                ),
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+        crate::tui::opencode::Phase::Error(message) => {
             body.push(Line::from(""));
-            for line in wrap_words(
-                "This is the exact approved scope. Confirm only if you agree.",
-                usize::from(width),
-            ) {
-                body.push(Line::from(Span::styled(
-                    line,
-                    Style::default().fg(theme::TEXT),
-                )));
-            }
-        }
-    } else if executing {
-        body.push(Line::from(Span::styled(
-            "MOVING SAFE ITEMS TO THE HOLDING AREA",
-            Style::default()
-                .fg(theme::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        )));
-        for line in wrap_words(
-            "Each item is checked again before it moves. Nothing is deleted.",
-            usize::from(width),
-        ) {
             body.push(Line::from(Span::styled(
-                line,
-                Style::default().fg(theme::MUTED),
-            )));
-        }
-    } else if planning {
-        body.push(Line::from(Span::styled(
-            "PREPARING THE MOVE",
-            Style::default()
-                .fg(theme::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        )));
-        for line in wrap_words(
-            "Checking the items again. Nothing is moved yet.",
-            usize::from(width),
-        ) {
-            body.push(Line::from(Span::styled(
-                line,
-                Style::default().fg(theme::MUTED),
-            )));
-        }
-    } else if let Some(summary) = &summary {
-        if !summary.has_safe_items() {
-            body.push(Line::from(Span::styled(
-                "Nothing safe to move right now.",
+                message.clone(),
                 Style::default().fg(theme::AMBER),
             )));
-        }
-        let remaining = chunks[1]
-            .height
-            .saturating_sub(u16::try_from(body.len()).unwrap_or(u16::MAX));
-        body.extend(summary_table(
-            summary,
-            width,
-            remaining,
-            area.height,
-            glyphs,
-        ));
-    } else {
-        for line in wrap_words("Checking your disk…", usize::from(width)) {
             body.push(Line::from(Span::styled(
-                line,
+                "Nothing was changed if the safety checks did not pass.",
                 Style::default().fg(theme::MUTED),
             )));
         }
     }
-    render_body(frame, body, chunks[1]);
-
-    render_summary_footer(
-        frame,
-        chunks[2],
-        width,
-        summary.as_ref(),
-        confirming,
-        executing,
-        planning,
-    );
+    render_body(frame, body, area_with_footer(area));
+    let (action, hint) = match state.phase() {
+        crate::tui::opencode::Phase::Blocked(_) => {
+            if state.shutdown_running() {
+                ("Closing OpenCode…", "Please wait")
+            } else if matches!(state.shutdown_confirm(), Some(true)) {
+                ("[ Y ] Force stop OpenCode   [ N ] Cancel", "? help")
+            } else if state.shutdown_confirm().is_some() {
+                ("[ Y ] Close OpenCode safely   [ N ] Cancel", "? help")
+            } else if !state.shutdown_targets().is_empty() {
+                (
+                    "[ ENTER ] Check again   [ C ] Close OpenCode safely",
+                    "F force stop   ·   ESC back   ·   ? help",
+                )
+            } else {
+                ("[ ENTER ] Check again", "ESC back   ·   ? help")
+            }
+        }
+        crate::tui::opencode::Phase::Projects => (
+            "[ ENTER ] Open project   [ R ] Review selected",
+            "SPACE select   ·   A all   ·   N none   ·   V optimise database   ·   ESC back",
+        ),
+        crate::tui::opencode::Phase::Sessions(_) => (
+            "[ ENTER ] Back to projects   [ R ] Review selected",
+            "SPACE select   ·   A all   ·   N none   ·   ESC back",
+        ),
+        crate::tui::opencode::Phase::Review => (
+            "[ ENTER ] Approve cleanup",
+            "ESC cancel   ·   V optimize   ·   ? help",
+        ),
+        crate::tui::opencode::Phase::Result(_) | crate::tui::opencode::Phase::Error(_) => {
+            ("[ ENTER ] Back to overview", "? help   ·   q quit")
+        }
+        _ => ("Working…", "Please wait"),
+    };
+    action_footer(frame, footer_rect(area), action, hint);
 }
 
-fn render_summary_footer(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    width: u16,
-    summary: Option<&super::cleanup_summary::CleanupSummary>,
-    confirming: bool,
-    executing: bool,
-    planning: bool,
-) {
-    if confirming {
-        action_footer(
-            frame,
-            area,
-            if width < 60 {
-                "[Y] Yes   [N] No"
-            } else {
-                "[ Y ] Yes, move safe items     [ N ] No"
-            },
-            "? help",
-        );
-    } else if executing {
-        action_footer(
-            frame,
-            area,
-            "Moving safe items…",
-            "c cancel at the next safety boundary   ·   ? help",
-        );
-    } else if planning {
-        action_footer(frame, area, "Preparing…", "? help");
-    } else if summary.is_some_and(super::cleanup_summary::CleanupSummary::has_safe_items) {
-        action_footer(
-            frame,
-            area,
-            if width < 60 {
-                "[ ENTER ] Move safe items"
-            } else {
-                "[ ENTER ] Move safe items to the holding area"
-            },
-            "d details   ·   ? help   ·   q quit",
-        );
-    } else {
-        action_footer(
-            frame,
-            area,
-            "[ S ] Check again",
-            "d details   ·   ? help   ·   q quit",
-        );
+fn area_with_footer(area: Rect) -> Rect {
+    Rect {
+        height: area.height.saturating_sub(2),
+        ..area
+    }
+}
+
+fn footer_rect(area: Rect) -> Rect {
+    Rect {
+        y: area.y + area.height.saturating_sub(2),
+        height: area.height.min(2),
+        ..area
     }
 }
 
@@ -921,321 +1410,1258 @@ fn plan_scope(app: &App) -> Option<(usize, u64, Option<u64>, Vec<&'static str>)>
     let mut names: Vec<&'static str> = plan
         .candidates
         .iter()
-        .filter_map(|candidate| group_for_name(&candidate.category))
-        .map(CleanupGroup::name)
+        .filter_map(|candidate| {
+            group_for_name(&candidate.category).map(super::cleanup_summary::CleanupGroup::name)
+        })
         .collect();
     names.sort_unstable();
     names.dedup();
     Some((count, primary, plan.estimated_allocated_bytes, names))
 }
 
-#[allow(clippy::too_many_lines)] // one result layout
-fn render_cleanup_result(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let chunks = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Min(0),
-        Constraint::Length(2),
-    ])
-    .split(area);
-    let compact = area.height < 20 || area.width < 60;
-    let outcome = app.plan().outcome();
-    let error = app.plan().error();
-    let attention = app.plan().report().map_or(0, |report| {
-        report
-            .operations
-            .iter()
-            .filter(|outcome| {
-                !matches!(
-                    outcome.status,
-                    crate::executor::OperationStatus::Quarantined { .. }
-                )
-            })
-            .count()
-    });
-    let title = if error.is_some() || attention > 0 {
-        ("CLEANUP NEEDS A LOOK", theme::AMBER)
-    } else {
-        ("CLEANUP COMPLETE", theme::GREEN)
-    };
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled(
-                title.0,
-                Style::default().fg(title.1).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                "Nothing was permanently deleted.",
-                Style::default().fg(theme::MUTED),
-            )),
-        ]),
-        chunks[0],
-    );
-
-    let mut body: Vec<Line<'static>> = Vec::new();
-    if error.is_some() {
+#[allow(clippy::too_many_lines)] // one results layout
+fn render_cleanup_results(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let width = area.width;
+    let summary = app.cleanup_summary();
+    let empty = super::cleanup_summary::CleanupSummary::default();
+    let rows = category_rows(summary.as_ref().unwrap_or(&empty));
+    let safe: Vec<&CategoryRow> = rows.iter().filter(|row| row.has_safe()).collect();
+    let blocked: Vec<&CategoryRow> = rows
+        .iter()
+        .filter(|row| row.needs_attention() && !row.has_safe())
+        .collect();
+    let name_width = list_name_width(width);
+    let safe_bytes = summary.as_ref().map_or(0, |summary| summary.safe_bytes);
+    let mut body: Vec<Line<'static>> = vec![
+        Line::from(Span::styled(
+            "CLEANUP SUMMARY",
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "Potential space recovery (estimate)",
+            Style::default().fg(theme::MUTED),
+        )),
+        Line::from(Span::styled(
+            super::guided::format_size(safe_bytes),
+            Style::default()
+                .fg(theme::GREEN)
+                .add_modifier(Modifier::BOLD),
+        )),
+        rule_line(width),
+        Line::from(Span::styled(
+            "READY TO REVIEW",
+            Style::default().fg(theme::GREEN),
+        )),
+    ];
+    if safe.is_empty() {
         body.push(Line::from(Span::styled(
-            "The cleanup could not finish safely.",
+            "No safe cleanup found.",
+            Style::default().fg(theme::MUTED),
+        )));
+    } else {
+        for row in &safe {
+            let mut spans = vec![
+                Span::styled(
+                    format!("{:<name_width$}", truncate_chars(row.name, name_width)),
+                    Style::default().fg(theme::TEXT),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    super::guided::format_size(row.safe_bytes),
+                    Style::default().fg(theme::TEXT),
+                ),
+            ];
+            if row.needs_attention() && width >= 60 {
+                spans.push(Span::styled(
+                    format!(
+                        "  ·  {}",
+                        checking_phrase(row.review_items + row.protected_items)
+                    ),
+                    Style::default().fg(theme::AMBER),
+                ));
+            }
+            body.push(Line::from(spans));
+            if row.needs_attention() && width < 60 {
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "  {}",
+                        checking_phrase(row.review_items + row.protected_items)
+                    ),
+                    Style::default().fg(theme::AMBER),
+                )));
+            }
+        }
+    }
+    body.push(rule_line(width));
+    body.push(Line::from(Span::styled(
+        "CANNOT CLEAN YET",
+        Style::default().fg(theme::AMBER),
+    )));
+    if blocked.is_empty() {
+        body.push(Line::from(Span::styled(
+            "No other items are blocked.",
+            Style::default().fg(theme::MUTED),
+        )));
+    } else {
+        for row in &blocked {
+            let (label, color) = attention_label(app, row, width);
+            body.push(Line::from(vec![
+                Span::styled(
+                    format!("{:<name_width$}", truncate_chars(row.name, name_width)),
+                    Style::default().fg(theme::TEXT),
+                ),
+                Span::raw("  "),
+                Span::styled(label, Style::default().fg(color)),
+            ]));
+        }
+        if blocked.iter().any(|row| row.review_items > 0) {
+            body.push(Line::from(Span::styled(
+                "Needs-review items: press Enter, then x to approve.",
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+        if app.opencode_maintenance_available() {
+            body.push(Line::from(Span::styled(
+                "OpenCode database: press o to optimize / review sessions.",
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+    }
+    render_body(frame, body, area_with_footer(area));
+    let has_review = blocked.iter().any(|row| row.review_items > 0);
+    let (action, hint) = if safe.is_empty() && has_review {
+        (
+            "[ ENTER ] Review needs-review items",
+            "o OpenCode · d why · R rescan · ? help · q quit",
+        )
+    } else if safe.is_empty() {
+        (
+            "[ R ] Scan again",
+            "d why this is here   ·   ? help   ·   q quit",
+        )
+    } else {
+        (
+            "[ ENTER ] Review safe items",
+            if width < 60 {
+                "R rescan · d why · ? help"
+            } else {
+                "O opencode   ·   R rescan   ·   d why this is here   ·   ? help   ·   q quit"
+            },
+        )
+    };
+    action_footer(frame, footer_rect(area), action, hint);
+}
+
+#[allow(clippy::too_many_lines)] // one review layout
+/// Small category glyph for selection rows (protected rows use the
+/// lock in the checkbox slot instead of a second icon).
+fn row_icon(name: &str, protected_slot: bool) -> &'static str {
+    if protected_slot {
+        return "";
+    }
+    match name {
+        "Claude Code" => "✦",
+        "Temporary files" => "◐",
+        "npm / Node.js" => "▦",
+        "Python caches" => "⬣",
+        _ => "◆",
+    }
+}
+
+#[allow(clippy::too_many_lines)] // one selection layout: header, box, eligible and excluded sections
+fn render_cleanup_review(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    if app.plan().is_executing() || app.plan().status().is_running() {
+        render_cleaning(frame, app, area);
+        return;
+    }
+    if app.plan().is_confirming() {
+        render_clean_confirmation(frame, app, area);
+        return;
+    }
+    // Full-width layout with a readable cap: the selection summary box
+    // and category rows use the available width on wide terminals and
+    // stack on narrow ones. The footer is always pinned visible.
+    let margin = 2.min(area.width);
+    let inner = Rect {
+        x: area.x + margin,
+        y: area.y,
+        width: area.width.saturating_sub(margin * 2).clamp(1, 160),
+        height: area.height,
+    };
+    let width = inner.width;
+    let summary = app.cleanup_summary();
+    let empty = super::cleanup_summary::CleanupSummary::default();
+    let rows = category_rows(summary.as_ref().unwrap_or(&empty));
+    let safe_bytes = summary.as_ref().map_or(0, |summary| summary.safe_bytes);
+    let (selected_bytes, selected_items) = app.selected_totals();
+    let scanned = summary.is_some();
+    let name_width = list_name_width(width);
+
+    let brand = "CLEANFORGE";
+    let tag = "CLEANUP REVIEW";
+    let header_pad = usize::from(width)
+        .saturating_sub(brand.len() + tag.len())
+        .max(1);
+    let mut body: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::styled(
+                brand.to_owned(),
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" ".repeat(header_pad)),
+            Span::styled(tag.to_owned(), Style::default().fg(theme::MUTED)),
+        ]),
+        Line::from(Span::styled(
+            "REVIEW WHAT WILL BE CLEANED",
+            Style::default()
+                .fg(theme::TEXT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "SAFE TO CLEAN is included with space. NEEDS REVIEW needs x approval.",
+            Style::default().fg(theme::MUTED),
+        )),
+        {
+            let found = summary.as_ref().map_or(0, |summary| {
+                summary
+                    .safe_bytes
+                    .saturating_add(summary.review_bytes)
+                    .saturating_add(summary.protected_bytes)
+            });
+            Line::from(Span::styled(
+                format!(
+                    "Found {} · ready {} · needs review {} · kept safe {}",
+                    super::guided::format_size(found),
+                    super::guided::format_size(safe_bytes),
+                    super::guided::format_size(
+                        summary.as_ref().map_or(0, |summary| summary.review_bytes)
+                    ),
+                    super::guided::format_size(
+                        summary
+                            .as_ref()
+                            .map_or(0, |summary| summary.protected_bytes)
+                    )
+                ),
+                Style::default().fg(theme::MUTED),
+            ))
+        },
+    ];
+
+    // Recovery summary box: planner totals only, updates immediately
+    // with selection state.
+    // Boxes span the content column (itself capped at 160 cols) so
+    // wide terminals are actually used instead of stopping mid-screen.
+    let box_width = usize::from(width).max(20);
+    let box_line = |left: &str, right: &str, style: Style| -> Line<'static> {
+        let inner_w = box_width.saturating_sub(4);
+        let text = format!("{left}{right}");
+        let pad = inner_w.saturating_sub(text.chars().count());
+        Line::from(Span::styled(
+            format!("│  {text}{}│", " ".repeat(pad)),
+            style,
+        ))
+    };
+    let edge = |left: char, fill: char, right: char| -> Line<'static> {
+        Line::from(Span::styled(
+            format!(
+                "{left}{}{right}",
+                fill.to_string().repeat(box_width.saturating_sub(2))
+            ),
+            Style::default().fg(theme::BORDER),
+        ))
+    };
+    let title_fill = box_width.saturating_sub(2 + "─ YOUR SELECTION ".len());
+    body.push(Line::from(Span::styled(
+        format!("┌─ YOUR SELECTION {}┐", "─".repeat(title_fill)),
+        Style::default().fg(theme::BORDER),
+    )));
+    body.push(box_line(
+        &format!(
+            "{} — estimated recovery",
+            super::guided::format_size(selected_bytes)
+        ),
+        "",
+        Style::default()
+            .fg(if selected_items > 0 {
+                theme::GREEN
+            } else {
+                theme::MUTED
+            })
+            .add_modifier(Modifier::BOLD),
+    ));
+    let selected_line = if selected_items > 0 {
+        format!(
+            "{} item(s) selected · Nothing has been removed yet",
+            super::guided::format_count(selected_items)
+        )
+    } else {
+        "Nothing selected yet".to_owned()
+    };
+    body.push(box_line(
+        &selected_line,
+        "",
+        Style::default().fg(theme::MUTED),
+    ));
+    if safe_bytes > selected_bytes {
+        body.push(box_line(
+            &format!(
+                "Safe to clean now: {}",
+                super::guided::format_size(safe_bytes)
+            ),
+            "",
+            Style::default().fg(theme::MUTED),
+        ));
+    }
+    body.push(edge('└', '─', '┘'));
+
+    let mut row_starts: Vec<usize> = Vec::new();
+    let eligible: Vec<&CategoryRow> = rows.iter().filter(|row| row.has_safe()).collect();
+    let excluded: Vec<(usize, &CategoryRow)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_index, row)| !row.has_safe())
+        .collect();
+
+    body.push(Line::from(Span::styled(
+        "ITEMS TO CLEAN",
+        Style::default()
+            .fg(theme::TEXT)
+            .add_modifier(Modifier::BOLD),
+    )));
+    if eligible.is_empty() {
+        body.push(Line::from(Span::styled(
+            "  No safe items right now.",
+            Style::default().fg(theme::MUTED),
+        )));
+    }
+    for row in &eligible {
+        let index = rows
+            .iter()
+            .position(|candidate| candidate.name == row.name)
+            .unwrap_or(0);
+        row_starts.push(body.len());
+        let cursor = index == app.review_cursor();
+        let prefix = if cursor { ">" } else { " " };
+        let selected = row
+            .groups
+            .iter()
+            .any(|group| app.selected_groups().contains(group));
+        let check = if selected { "[✓]" } else { "[ ]" };
+        body.push(Line::from(vec![
+            Span::styled(
+                format!("{prefix} {check} "),
+                Style::default().fg(if cursor {
+                    theme::ACCENT
+                } else if selected {
+                    theme::GREEN
+                } else {
+                    theme::TEXT
+                }),
+            ),
+            Span::styled(
+                format!(
+                    "{} {:<name_width$}",
+                    row_icon(row.name, false),
+                    truncate_chars(row.name, name_width.saturating_sub(2))
+                ),
+                Style::default().fg(theme::TEXT).add_modifier(if selected {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                super::guided::format_size(row.safe_bytes),
+                Style::default()
+                    .fg(if selected { theme::GREEN } else { theme::TEXT })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        let status_spans = vec![Span::styled(
+            "  SAFE TO CLEAN",
+            Style::default().fg(theme::GREEN),
+        )];
+        body.push(Line::from(status_spans));
+        let mut detail_spans = vec![Span::styled(
+            format!(
+                "  {} eligible item(s)",
+                super::guided::format_count(row.safe_items)
+            ),
+            Style::default().fg(theme::MUTED),
+        )];
+        if row.protected_items > 0 {
+            detail_spans.push(Span::styled(
+                format!(
+                    " · {} kept safe",
+                    super::guided::format_count(row.protected_items)
+                ),
+                Style::default().fg(theme::MUTED),
+            ));
+        }
+        if row.review_items > 0 {
+            let approved = app.row_review_approved(index);
+            detail_spans.push(Span::styled(
+                if approved {
+                    format!(
+                        " · {} review incl. (x undo)",
+                        super::guided::format_count(row.review_items)
+                    )
+                } else {
+                    format!(
+                        " · {} review (x)",
+                        super::guided::format_count(row.review_items)
+                    )
+                },
+                Style::default().fg(theme::AMBER),
+            ));
+        }
+        body.push(Line::from(detail_spans));
+    }
+
+    body.push(Line::from(Span::styled(
+        "ITEMS NOT INCLUDED",
+        Style::default()
+            .fg(theme::TEXT)
+            .add_modifier(Modifier::BOLD),
+    )));
+    if !excluded.is_empty() {
+        body.push(edge('┌', '─', '┐'));
+    }
+    for (position, (index, row)) in excluded.iter().enumerate() {
+        row_starts.push(body.len());
+        let cursor = *index == app.review_cursor();
+        let prefix = if cursor { ">" } else { " " };
+        let review_approved = app.row_review_approved(*index);
+        let (icon, name_color) = if review_approved {
+            ("[✓]", theme::AMBER)
+        } else if row.protected_items > 0 && row.review_items == 0 {
+            ("[🔒]", theme::MUTED)
+        } else if row.review_items > 0 {
+            ("[ ]", theme::AMBER)
+        } else if row.protected_items > 0 {
+            ("[🔒]", theme::MUTED)
+        } else {
+            ("[ ]", theme::MUTED)
+        };
+        body.push(Line::from(vec![
+            Span::styled(
+                format!("{prefix} {icon} "),
+                Style::default().fg(if cursor { theme::ACCENT } else { theme::MUTED }),
+            ),
+            Span::styled(
+                format!(
+                    "{} {:<name_width$}",
+                    row_icon(row.name, true),
+                    truncate_chars(row.name, name_width.saturating_sub(2))
+                ),
+                Style::default().fg(name_color),
+            ),
+        ]));
+        // Plain-language reason line(s). OpenCode running gets the
+        // two-line explanation; other states use the shared label.
+        let running = row.name == "OpenCode"
+            && app
+                .opencode_status()
+                .blocked()
+                .is_some_and(|blocked| blocked == crate::tui::app::OpenCodeBlocked::ProcessRunning);
+        if running {
+            body.push(Line::from(Span::styled(
+                "  OpenCode is running",
+                Style::default().fg(theme::AMBER),
+            )));
+            body.push(Line::from(Span::styled(
+                "  Kept safe — close OpenCode before reviewing its cleanup options.",
+                Style::default().fg(theme::MUTED),
+            )));
+        } else if row.needs_attention() {
+            let (label, color) = attention_label(app, row, width);
+            let mut spans = vec![Span::styled("  ".to_owned(), Style::default().fg(color))];
+            spans.push(Span::styled(
+                format!(
+                    "{} · {}",
+                    if row.protected_items > 0 && row.review_items == 0 {
+                        "KEPT SAFE"
+                    } else {
+                        "NEEDS CHECKING"
+                    },
+                    label
+                ),
+                Style::default().fg(color),
+            ));
+            if row.review_items > 0 {
+                spans.push(Span::styled(
+                    format!(
+                        " · {} {} (x)",
+                        super::guided::format_size(row.review_bytes),
+                        if review_approved {
+                            "included"
+                        } else {
+                            "needs review"
+                        }
+                    ),
+                    Style::default().fg(theme::AMBER),
+                ));
+            }
+            body.push(Line::from(spans));
+        } else {
+            body.push(Line::from(Span::styled(
+                format!(
+                    "  {}",
+                    if scanned {
+                        "NO ITEMS FOUND"
+                    } else {
+                        "NOT SCANNED"
+                    }
+                ),
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+        if row.name == "OpenCode" && !running {
+            body.push(Line::from(Span::styled(
+                "  Press o to review OpenCode sessions & database",
+                Style::default().fg(theme::ACCENT),
+            )));
+        }
+        if position + 1 < excluded.len() {
+            body.push(edge('├', '─', '┤'));
+        }
+    }
+    if !excluded.is_empty() {
+        body.push(edge('└', '─', '┘'));
+    }
+
+    if let Some(error) = app.plan().error() {
+        body.push(Line::from(Span::styled(
+            "Cleanup could not be prepared.",
             Style::default().fg(theme::AMBER),
         )));
         body.push(Line::from(Span::styled(
-            super::guided::CLEANUP_INCOMPLETE,
+            error.to_owned(),
+            Style::default().fg(theme::MUTED),
+        )));
+    }
+    if let Some(notice) = app.notice() {
+        body.push(Line::from(Span::styled(
+            notice.to_owned(),
+            Style::default().fg(theme::AMBER),
+        )));
+    }
+
+    // Bounded scrolling: keep the cursor row visible without ever
+    // scrolling the header away unless the cursor moves below the fold.
+    let visible = area_with_footer(inner).height;
+    let cursor_line = row_starts.get(app.review_cursor()).copied().unwrap_or(0);
+    let max_offset = body.len().saturating_sub(usize::from(visible));
+    let offset = if cursor_line + 2 > usize::from(visible) {
+        (cursor_line + 2).saturating_sub(usize::from(visible))
+    } else {
+        0
+    }
+    .min(max_offset);
+    let scroll = u16::try_from(offset).unwrap_or(u16::MAX);
+    frame.render_widget(
+        ratatui::widgets::Paragraph::new(body)
+            .wrap(ratatui::widgets::Wrap { trim: false })
+            .scroll((scroll, 0)),
+        area_with_footer(inner),
+    );
+    let (action, hint) = if selected_items == 0 {
+        (
+            "Select an item: space safe · x needs review",
+            if width < 60 {
+                "j/k · space · x review · esc"
+            } else {
+                "↑↓/j/k move · space safe · x needs review · enter · esc back"
+            },
+        )
+    } else {
+        (
+            "[ ENTER ] Review & Continue",
+            if width < 60 {
+                "j/k · space · x review · esc"
+            } else {
+                "↑↓/j/k move · space safe · x needs review · enter · esc back"
+            },
+        )
+    };
+    action_footer(frame, footer_rect(inner), action, hint);
+}
+
+fn render_cleaning(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let width = area.width;
+    let planned = app
+        .plan()
+        .plan()
+        .map_or_else(|| app.selected_totals().1, |plan| plan.candidates.len());
+    let started = match app.plan().status() {
+        ScanStatus::Running { started } => Some(*started),
+        _ => None,
+    };
+    let mut body: Vec<Line<'static>> = vec![
+        Line::from(Span::styled(
+            "CLEANING YOUR DISK",
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            if app.plan().is_executing() {
+                "Moving safe items to safety storage…"
+            } else {
+                "Preparing the cleanup list…"
+            },
+            Style::default().fg(theme::TEXT),
+        )),
+        Line::from(""),
+    ];
+    let cells = usize::from(width).max(4);
+    let glyphs = super::guided::BarGlyphs::current();
+    let mut bar = vec![glyphs.free; cells];
+    if let Some(started) = started {
+        let block = 3.min(cells);
+        let position =
+            usize::try_from(started.elapsed().as_millis() / 120).unwrap_or(0) % (cells - block + 1);
+        for cell in bar.iter_mut().skip(position).take(block) {
+            *cell = glyphs.safe;
+        }
+    }
+    body.push(Line::from(Span::styled(
+        bar.into_iter().collect::<String>(),
+        Style::default().fg(theme::GREEN),
+    )));
+    body.push(Line::from(Span::styled(
+        format!("Items planned: {}", super::guided::format_count(planned)),
+        Style::default().fg(theme::TEXT),
+    )));
+    body.push(Line::from(Span::styled(
+        "Please wait…",
+        Style::default().fg(theme::MUTED),
+    )));
+    render_body(frame, body, area_with_footer(area));
+    action_footer(
+        frame,
+        footer_rect(area),
+        "Working…",
+        "c cancel at the next safe boundary   ·   ? help",
+    );
+}
+
+#[allow(clippy::too_many_lines)] // one confirmation layout
+fn render_clean_confirmation(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let width = area.width;
+    let mut body: Vec<Line<'static>> = Vec::new();
+    if let Some((count, primary, _allocated, names)) = plan_scope(app) {
+        body.push(Line::from(Span::styled(
+            "READY TO CLEAN".to_owned(),
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )));
+        body.push(Line::from(Span::styled(
+            format!(
+                "You selected {} {}.",
+                super::guided::format_count(count),
+                if count == 1 { "item" } else { "items" }
+            ),
             Style::default().fg(theme::TEXT),
         )));
+        body.push(Line::from(Span::styled(
+            format!("Size to clean: {}", super::guided::format_size(primary)),
+            Style::default().fg(theme::TEXT),
+        )));
+        body.push(Line::from(Span::styled(
+            "Execution will revalidate each item. Items that changed may be skipped for safety.",
+            Style::default().fg(theme::MUTED),
+        )));
+        let remeasured = app.plan().warnings().len();
+        if remeasured > 0 {
+            body.push(Line::from(Span::styled(
+                format!(
+                    "{} item(s) were re-measured; the earlier number came from a \
+                     partial scan. The planned figure is the re-measured size.",
+                    super::guided::format_count(remeasured)
+                ),
+                Style::default().fg(theme::AMBER),
+            )));
+        }
         body.push(Line::from(""));
+        for line in wrap_words(
+            "Nothing is deleted. Items move to safety storage and can be restored.",
+            usize::from(width),
+        ) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+        if !names.is_empty() {
+            for line in wrap_words(
+                &format!("Includes: {}", names.join(", ")),
+                usize::from(width),
+            ) {
+                body.push(Line::from(Span::styled(
+                    line,
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+        }
+        if let Some(plan) = app.plan().plan() {
+            body.push(Line::from(""));
+            body.push(Line::from(Span::styled(
+                "Items to clean:",
+                Style::default().fg(theme::TEXT),
+            )));
+            for candidate in plan.candidates.iter().take(6) {
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "· {} · {}",
+                        super::guided::friendly_location(std::path::Path::new(&candidate.path)),
+                        super::guided::format_size(crate::core::scan::primary_bytes(
+                            candidate.reclaimable_apparent_size(),
+                            candidate.allocated_size
+                        ))
+                    ),
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+            if plan.candidates.len() > 6 {
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "· and {} more",
+                        super::guided::format_count(plan.candidates.len() - 6)
+                    ),
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+        }
+        if app.plan().excluded() > 0 {
+            body.push(Line::from(Span::styled(
+                format!(
+                    "{} item(s) were left alone for safety ({} at scan time):",
+                    super::guided::format_count(app.plan().excluded()),
+                    super::guided::format_size(app.plan().excluded_bytes())
+                ),
+                Style::default().fg(theme::AMBER),
+            )));
+            for reason in app.plan().excluded_summary().iter().take(4) {
+                body.push(Line::from(Span::styled(
+                    format!("  · {reason}"),
+                    Style::default().fg(theme::BLUE_GREY),
+                )));
+            }
+            if app.plan().excluded_summary().len() > 4 {
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "  · and {} more reason(s)",
+                        super::guided::format_count(app.plan().excluded_summary().len() - 4)
+                    ),
+                    Style::default().fg(theme::BLUE_GREY),
+                )));
+            }
+        }
+        body.push(Line::from(""));
+        for line in wrap_words(
+            "This is the exact approved scope. Confirm only if you agree.",
+            usize::from(width),
+        ) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::TEXT),
+            )));
+        }
+    }
+    render_body(frame, body, area_with_footer(area));
+    action_footer(
+        frame,
+        footer_rect(area),
+        if width < 60 {
+            "[Y] Yes   [N] No"
+        } else {
+            "[ Y ] Yes, clean selected     [ N ] No"
+        },
+        "? help",
+    );
+}
+
+#[allow(clippy::too_many_lines)] // one recovery layout
+fn render_recovery_summary(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let width = area.width;
+    if let Some(failure) = app.plan_failure() {
+        let mut body: Vec<Line<'static>> = vec![Line::from(Span::styled(
+            "NOTHING COULD BE CLEANED",
+            Style::default()
+                .fg(theme::AMBER)
+                .add_modifier(Modifier::BOLD),
+        ))];
+        body.push(Line::from(""));
+        for line in wrap_words(&failure.message, usize::from(width)) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::TEXT),
+            )));
+        }
+        body.push(Line::from(""));
+        body.push(Line::from(Span::styled(
+            format!(
+                "Selected at scan time: {} · Planner accepted: 0 B",
+                super::guided::format_size(failure.selected_bytes)
+            ),
+            Style::default().fg(theme::TEXT),
+        )));
+        if failure.excluded_bytes > 0 {
+            body.push(Line::from(Span::styled(
+                format!(
+                    "Left alone: {} at scan time — these were not cleaned:",
+                    super::guided::format_size(failure.excluded_bytes)
+                ),
+                Style::default().fg(theme::AMBER),
+            )));
+        }
+        // Per-candidate evidence: the reason each selected item was
+        // refused, with a technical path view on `d`.
+        for (path, reason, bytes) in failure.items.iter().take(8) {
+            let size = if *bytes > 0 {
+                format!(" · {}", super::guided::format_size(*bytes))
+            } else {
+                String::new()
+            };
+            let shown = if app.plan_failure_paths() {
+                path.clone()
+            } else {
+                super::guided::friendly_location(std::path::Path::new(path)).to_owned()
+            };
+            body.push(Line::from(Span::styled(
+                format!("· {shown}{size} — {reason}"),
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+        if failure.items.len() > 8 {
+            body.push(Line::from(Span::styled(
+                format!(
+                    "· and {} more — press d for paths",
+                    super::guided::format_count(failure.items.len() - 8)
+                ),
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+        body.push(Line::from(""));
+        body.push(Line::from(Span::styled(
+            "Your selection is kept. Going back lets you change it, \
+             or scan again to re-measure.",
+            Style::default().fg(theme::MUTED),
+        )));
+        render_body(frame, body, area_with_footer(area));
+        action_footer(
+            frame,
+            footer_rect(area),
+            "[ ENTER ] Back to review",
+            if width < 60 {
+                "R scan again · esc review"
+            } else {
+                "ENTER/ESC back to review (selection kept) · R scan again"
+            },
+        );
+        return;
+    }
+    let outcome = app.plan().outcome();
+    let error = app.plan().error();
+    let mut body: Vec<Line<'static>> = Vec::new();
+    if outcome.is_none() && error.is_none() {
+        body.push(Line::from(Span::styled(
+            "NO CLEANUP RESULT",
+            Style::default().fg(theme::MUTED),
+        )));
+        body.push(Line::from(Span::styled(
+            "Run a cleanup first.",
+            Style::default().fg(theme::TEXT),
+        )));
+        render_body(frame, body, area_with_footer(area));
+        action_footer(
+            frame,
+            footer_rect(area),
+            "[ ENTER ] Back to overview",
+            "? help   ·   q quit",
+        );
+        return;
     }
     if let Some(outcome) = outcome {
         let report = &outcome.report;
         let moved = report.quarantined();
-        let moved_bytes = crate::core::scan::primary_bytes(
+        let skipped = report
+            .operations
+            .iter()
+            .filter(|operation| {
+                matches!(
+                    operation.status,
+                    crate::executor::OperationStatus::Skipped { .. }
+                )
+            })
+            .count();
+        let attention = report
+            .operations
+            .iter()
+            .filter(|operation| {
+                matches!(
+                    operation.status,
+                    crate::executor::OperationStatus::Failed { .. }
+                        | crate::executor::OperationStatus::RecoveryRequired { .. }
+                )
+            })
+            .count();
+        let zero_move = moved == 0 && !report.operations.is_empty();
+        let needs_look = error.is_some() || attention > 0 || zero_move;
+        body.push(Line::from(Span::styled(
+            if zero_move {
+                "NOTHING WAS MOVED"
+            } else if needs_look {
+                "CLEANUP NEEDS A LOOK"
+            } else {
+                "CLEANUP COMPLETE"
+            },
+            Style::default()
+                .fg(if needs_look {
+                    theme::AMBER
+                } else {
+                    theme::GREEN
+                })
+                .add_modifier(Modifier::BOLD),
+        )));
+        if zero_move {
+            body.push(Line::from(Span::styled(
+                "Every selected item was refused by the execution safety check, so no bytes \
+                 moved and no disk space changed.",
+                Style::default().fg(theme::TEXT),
+            )));
+        }
+        // Accounting, in plain words: what moved to safety is not the
+        // same as what the disk actually regained. The moved amount is
+        // the quarantined total; the recovered line is only ever the
+        // measured before/after free-space change (or not measured).
+        let quarantined = crate::core::scan::primary_bytes(
             report.quarantined_apparent_bytes,
             report.quarantined_allocated_bytes,
         );
-        let plan_primary = app.plan().plan().map_or(0, |plan| {
-            crate::core::scan::primary_bytes(
-                plan.estimated_apparent_bytes,
-                plan.estimated_allocated_bytes,
-            )
-        });
-        match outcome.freed_space() {
-            crate::tui::cleanup::FreedSpace::NotFreedYet => {
-                body.push(Line::from(Span::styled(
-                    if moved == 0 {
-                        "Nothing was moved.".to_owned()
-                    } else {
-                        format!(
-                            "Moved {} item(s) ({}) to the holding area.",
-                            super::guided::format_count(moved),
-                            super::guided::format_size(moved_bytes)
-                        )
-                    },
-                    Style::default()
-                        .fg(theme::ACCENT)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                body.push(Line::from(Span::styled(
-                    if compact {
-                        "Not freed yet. Nothing was deleted."
-                    } else {
-                        "Disk space is not freed yet. Nothing was deleted."
-                    },
-                    Style::default().fg(theme::MUTED),
-                )));
-            }
-            crate::tui::cleanup::FreedSpace::Measured(bytes) => {
-                body.push(Line::from(Span::styled(
-                    format!("Freed {} permanently.", super::guided::format_size(bytes)),
-                    Style::default()
-                        .fg(theme::GREEN)
-                        .add_modifier(Modifier::BOLD),
-                )));
-            }
-        }
-        if !compact {
-            body.push(Line::from(""));
-        }
-        if !compact
-            && area.height >= 20
-            && let (Some(usage), Some(before), Some(after)) =
-                (current_disk(app), outcome.free_before, outcome.free_after)
-        {
-            let total = usage.total_bytes;
-            let used_before = total.saturating_sub(before);
-            let used_after = total.saturating_sub(after);
-            let width = area.width;
-            let glyphs = super::guided::BarGlyphs::current();
-            let (before_bar, _) = guided_bar_plain(
-                total,
-                &[super::bars::Segment {
-                    bytes: used_before,
-                    glyph: glyphs.untouched,
-                    color: Some(theme::MUTED),
-                }],
-                width,
-                glyphs.empty,
-            );
-            let (after_bar, _) = guided_bar_plain(
-                total,
-                &[super::bars::Segment {
-                    bytes: used_after,
-                    glyph: glyphs.untouched,
-                    color: Some(theme::MUTED),
-                }],
-                width,
-                glyphs.empty,
-            );
+        if zero_move {
             body.push(Line::from(Span::styled(
-                format!(
-                    "YOUR DISK BEFORE  {} used · {} free",
-                    super::guided::format_size(used_before),
-                    super::guided::format_size(total.saturating_sub(used_before))
-                ),
-                Style::default().fg(theme::MUTED),
-            )));
-            body.push(before_bar);
-            body.push(Line::from(Span::styled(
-                format!(
-                    "YOUR DISK AFTER  {} used · {} free",
-                    super::guided::format_size(used_after),
-                    super::guided::format_size(total.saturating_sub(used_after))
-                ),
-                Style::default().fg(theme::MUTED),
-            )));
-            body.push(after_bar);
-            if super::bars::filled(width, used_before, total)
-                == super::bars::filled(width, used_after, total)
-            {
-                body.push(Line::from(Span::styled(
-                    "This cleanup is too small to show here.",
-                    Style::default().fg(theme::MUTED),
-                )));
-            }
-            body.push(Line::from(""));
-        }
-        let glyphs = super::guided::BarGlyphs::current();
-        let width = area.width;
-        let (moved_bar, _) = guided_bar_plain(
-            moved_bytes.max(1),
-            &[super::bars::Segment {
-                bytes: moved_bytes,
-                glyph: glyphs.decision,
-                color: Some(theme::AMBER),
-            }],
-            width,
-            glyphs.empty,
-        );
-        body.push(Line::from(vec![
-            Span::styled("MOVED  ", Style::default().fg(theme::AMBER)),
-            Span::styled(
-                if compact {
-                    super::guided::format_size(moved_bytes)
-                } else {
-                    format!(
-                        "{} (still on disk)",
-                        super::guided::format_size(moved_bytes)
-                    )
-                },
-                Style::default().fg(theme::TEXT),
-            ),
-        ]));
-        body.push(moved_bar);
-        match outcome.freed_space() {
-            crate::tui::cleanup::FreedSpace::NotFreedYet => {
-                body.push(Line::from(vec![
-                    Span::styled("FREED  ", Style::default().fg(theme::MUTED)),
-                    Span::styled(
-                        if compact {
-                            "not freed yet"
-                        } else {
-                            "not freed yet — items are in the holding area"
-                        },
-                        Style::default().fg(theme::MUTED),
-                    ),
-                ]));
-            }
-            crate::tui::cleanup::FreedSpace::Measured(bytes) => {
-                let (freed_bar, _) = guided_bar_plain(
-                    bytes.max(1),
-                    &[super::bars::Segment {
-                        bytes,
-                        glyph: glyphs.safe,
-                        color: Some(theme::GREEN),
-                    }],
-                    width,
-                    glyphs.empty,
-                );
-                body.push(Line::from(vec![
-                    Span::styled("FREED  ", Style::default().fg(theme::GREEN)),
-                    Span::styled(
-                        format!("{} (measured)", super::guided::format_size(bytes)),
-                        Style::default().fg(theme::GREEN),
-                    ),
-                ]));
-                body.push(freed_bar);
-            }
-        }
-        if compact {
-            if attention > 0 {
-                body.push(Line::from(Span::styled(
-                    format!(
-                        "{} need a look; press d for details.",
-                        super::guided::format_count(attention)
-                    ),
-                    Style::default().fg(theme::AMBER),
-                )));
-            }
-        } else {
-            body.push(Line::from(""));
-            match outcome.free_delta() {
-            Some(delta) if delta > 0 => body.push(Line::from(Span::styled(
-                format!(
-                    "Free-space change during this run: +{} (measured; includes other activity).",
-                    super::guided::format_size(u64::try_from(delta).unwrap_or(0))
-                ),
-                Style::default().fg(theme::MUTED),
-            ))),
-            Some(0) => body.push(Line::from(Span::styled(
-                "Free-space change during this run: none (measured).",
-                Style::default().fg(theme::MUTED),
-            ))),
-            Some(delta) => body.push(Line::from(Span::styled(
-                format!(
-                    "Free-space change during this run: {} lower (measured; includes other activity).",
-                    super::guided::format_size(delta.unsigned_abs())
-                ),
+                "Nothing was quarantined — no bytes moved.",
                 Style::default().fg(theme::AMBER),
-            ))),
-            None => body.push(Line::from(Span::styled(
-                "Free-space change during this run could not be measured.",
-                Style::default().fg(theme::MUTED),
-            ))),
-        }
+            )));
+        } else {
             body.push(Line::from(Span::styled(
                 format!(
-                    "Estimated cleanup size: {} (not freed space).",
-                    super::guided::format_size(plan_primary)
+                    "{} moved to safety",
+                    super::guided::format_size(quarantined)
                 ),
-                Style::default().fg(theme::MUTED),
-            )));
-            body.push(Line::from(Span::styled(
-                format!(
-                    "Moved items still use disk space: {} in the holding area.",
-                    super::guided::format_size(moved_bytes)
-                ),
-                Style::default().fg(theme::MUTED),
-            )));
-            if attention > 0 {
-                body.push(Line::from(Span::styled(
-                    format!(
-                        "{} item(s) need a look — press d for details.",
-                        super::guided::format_count(attention)
-                    ),
-                    Style::default().fg(theme::AMBER),
-                )));
-            }
-            body.push(Line::from(""));
-            body.push(Line::from(Span::styled(
-                "You can put items back from the holding area with r.",
-                Style::default().fg(theme::MUTED),
+                Style::default()
+                    .fg(theme::GREEN)
+                    .add_modifier(Modifier::BOLD),
             )));
         }
-    } else if error.is_none() {
+        let change = match outcome.free_delta() {
+            Some(0) => "0 B measured".to_owned(),
+            Some(delta) if delta > 0 => format!(
+                "+{} measured",
+                super::guided::format_size(u64::try_from(delta).unwrap_or(0))
+            ),
+            Some(delta) => format!(
+                "decreased by {} (measured)",
+                super::guided::format_size(delta.unsigned_abs())
+            ),
+            None => "not measured".to_owned(),
+        };
         body.push(Line::from(Span::styled(
-            "No cleanup result is available.",
+            format!("Not reclaimed by moving · free-space change: {change}"),
             Style::default().fg(theme::MUTED),
         )));
-    }
-
-    render_body(frame, body, chunks[1]);
-    action_footer(
-        frame,
-        chunks[2],
-        if area.width < 60 {
-            "[ ENTER ] Done   [ R ] Put back"
+        let summary_line = if zero_move {
+            "No files were moved. Your selection is unchanged; scan again to re-measure."
         } else {
-            "[ ENTER ] Done          [ R ] Put items back"
-        },
-        "d details   ·   ? help   ·   q quit",
-    );
+            "Your files were moved to safety. Disk space has not been \
+             permanently reclaimed yet."
+        };
+        for line in wrap_words(summary_line, usize::from(width)) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+        body.push(rule_line(width));
+        body.push(Line::from(Span::styled(
+            format!("Items removed: {}", super::guided::format_count(moved)),
+            Style::default().fg(theme::TEXT),
+        )));
+        body.push(Line::from(Span::styled(
+            format!("Items skipped: {}", super::guided::format_count(skipped)),
+            Style::default().fg(theme::TEXT),
+        )));
+        body.push(Line::from(Span::styled(
+            format!(
+                "Items needing attention: {}",
+                super::guided::format_count(attention)
+            ),
+            Style::default().fg(if attention > 0 {
+                theme::AMBER
+            } else {
+                theme::TEXT
+            }),
+        )));
+        if let (Some(usage), Some(before), Some(after)) =
+            (current_disk(app), outcome.free_before, outcome.free_after)
+        {
+            let total = usage.total_bytes;
+            body.push(Line::from(Span::styled(
+                format!(
+                    "Storage before: {} used",
+                    super::guided::format_size(total.saturating_sub(before))
+                ),
+                Style::default().fg(theme::MUTED),
+            )));
+            body.push(Line::from(Span::styled(
+                format!(
+                    "Storage after: {} used",
+                    super::guided::format_size(total.saturating_sub(after))
+                ),
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+        // Why anything was left alone — bounded, plain language. This
+        // is where a smaller-than-estimate result is explained.
+        let left_alone: Vec<&crate::executor::OperationOutcome> = report
+            .operations
+            .iter()
+            .filter(|operation| {
+                matches!(
+                    operation.status,
+                    crate::executor::OperationStatus::Skipped { .. }
+                        | crate::executor::OperationStatus::Failed { .. }
+                        | crate::executor::OperationStatus::RecoveryRequired { .. }
+                )
+            })
+            .collect();
+        if !left_alone.is_empty() {
+            body.push(Line::from(""));
+            body.push(Line::from(Span::styled(
+                "Left alone:",
+                Style::default().fg(theme::AMBER),
+            )));
+            for operation in left_alone.iter().take(5) {
+                let reason = match &operation.status {
+                    crate::executor::OperationStatus::Skipped { reason }
+                    | crate::executor::OperationStatus::Failed { reason }
+                    | crate::executor::OperationStatus::RecoveryRequired { reason, .. } => {
+                        plain_skip_reason(reason)
+                    }
+                    crate::executor::OperationStatus::Quarantined { .. } => String::new(),
+                };
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "· {} — {}",
+                        super::guided::friendly_location(&operation.path),
+                        truncate_chars(&reason, 72)
+                    ),
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+            if left_alone.len() > 5 {
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "· and {} more",
+                        super::guided::format_count(left_alone.len() - 5)
+                    ),
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+        }
+        if app.outcome_details() {
+            body.push(Line::from(""));
+            body.push(Line::from(Span::styled(
+                "EXECUTION DETAILS",
+                Style::default().fg(theme::ACCENT),
+            )));
+            for operation in report.operations.iter().take(8) {
+                let state = matches!(
+                    operation.status,
+                    crate::executor::OperationStatus::Quarantined { .. }
+                )
+                .then_some("moved")
+                .unwrap_or("not moved");
+                let plan_fp = operation
+                    .detail
+                    .plan_fingerprint
+                    .as_deref()
+                    .map_or("-", |fp| fp.get(..12).unwrap_or(fp));
+                let exec_fp = operation
+                    .detail
+                    .executor_fingerprint
+                    .as_deref()
+                    .map_or("-", |fp| fp.get(..12).unwrap_or(fp));
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "· {} · {} · planned {} · plan {} · exec {} · {}",
+                        super::guided::friendly_location(&operation.path),
+                        state,
+                        super::guided::format_size(operation.detail.planned_bytes),
+                        plan_fp,
+                        exec_fp,
+                        operation.detail.reason_code.as_deref().unwrap_or("ok")
+                    ),
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+        }
+    } else if let Some(error) = error {
+        body.push(Line::from(Span::styled(
+            "CLEANUP NEEDS A LOOK",
+            Style::default()
+                .fg(theme::AMBER)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for line in wrap_words(super::guided::CLEANUP_INCOMPLETE, usize::from(width)) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::TEXT),
+            )));
+        }
+        let _ = error;
+    }
+    render_body(frame, body, area_with_footer(area));
+    let has_moved = outcome.is_some_and(|outcome| outcome.report.quarantined() > 0);
+    if outcome.is_some_and(|outcome| {
+        outcome.report.quarantined() == 0 && !outcome.report.operations.is_empty()
+    }) {
+        action_footer(
+            frame,
+            footer_rect(area),
+            "[ ENTER ] Back to review",
+            "R scan again   ·   d execution details   ·   ? help",
+        );
+        return;
+    }
+    let (action, hint) = if has_moved {
+        (
+            "[ ENTER ] Permanently free disk space",
+            if width < 60 {
+                "R holding area · S scan · esc overview"
+            } else {
+                "ENTER/F free space permanently · R holding area · S scan again · esc overview"
+            },
+        )
+    } else {
+        (
+            "[ ENTER ] Back to overview",
+            if width < 60 {
+                "R holding area   ·   S scan   ·   ? help"
+            } else {
+                "R holding area   ·   S scan again   ·   d why this is here   ·   ? help"
+            },
+        )
+    };
+    action_footer(frame, footer_rect(area), action, hint);
+}
+
+/// Plain-language explanation for a purge request that could not start.
+fn plain_purge_error(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("permissions")
+        || lower.contains("owner uid")
+        || lower.contains("metadata refused")
+        || lower.contains("metadata directory")
+        || lower.contains("lock_error")
+    {
+        "CleanForge blocked this action because quarantine metadata has an ownership or permission problem. Nothing was changed. Run `cleanforge quarantine permissions` to inspect; correct ownership/mode manually after review. CleanForge will not change permissions automatically."
+    } else if lower.contains("reservation") || lower.contains("reserved by") {
+        "Another session holds a durable reservation for the selected item(s). Nothing was changed. Inspect the reservation; only the owning session can execute, cancel or release it, or an operator can perform explicit recovery review."
+    } else if lower.contains("approval") || lower.contains("select") {
+        "The selection changed before removal started; nothing was removed."
+    } else if lower.contains("manifest") || lower.contains("corrupt") {
+        "The holding list could not be read; nothing was removed."
+    } else if lower.contains("lock") || lower.contains("busy") {
+        "CleanForge is busy in another session. The requested action was not executed and no data was changed by this request. Inspect current state or retry after the other session finishes."
+    } else if lower.contains("conflict")
+        || lower.contains("approval snapshot")
+        || lower.contains("stale")
+    {
+        "The approval no longer matches current quarantine state; nothing was changed. Inspect again and approve anew."
+    } else {
+        "Open details for technical information."
+    }
+}
+
+/// Plain-language per-item refusal reason for permanent removal.
+fn plain_purge_failure(reason: &str) -> String {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("size changed") {
+        "its stored size no longer matches the record, so it was left untouched".to_owned()
+    } else if lower.contains("missing or unreadable") {
+        "its stored file is missing or unreadable".to_owned()
+    } else if lower.contains("identity changed") || lower.contains("identity no longer matches") {
+        "the stored object is not the one that was moved into quarantine".to_owned()
+    } else if lower.contains("is a symlink") {
+        "the stored item is a link, not a normal file".to_owned()
+    } else if lower.contains("type no longer matches") {
+        "its stored type no longer matches the record".to_owned()
+    } else if lower.contains("not held") || lower.contains("no longer in the holding manifest") {
+        "it is no longer held in the holding area".to_owned()
+    } else if lower.contains("could not record removal intent") {
+        "the holding list could not be updated, so nothing was deleted".to_owned()
+    } else if lower.contains("not attempted because the holding list") {
+        "not attempted because the holding list could not be updated after another removal"
+            .to_owned()
+    } else if lower.contains("holding list could not be updated") {
+        "its files were deleted but the holding list could not be updated".to_owned()
+    } else if lower.contains("holding record could not be restored") {
+        "nothing was deleted, but the holding record needs recovery inspection".to_owned()
+    } else if lower.contains("cannot measure the stored item") {
+        "it could not be measured before deletion, so it was left untouched".to_owned()
+    } else if lower.contains("cannot pin") || lower.contains("cannot anchor") {
+        "the holding area could not be safely addressed".to_owned()
+    } else if lower.contains("permanent removal in progress") {
+        "removal was interrupted; automatic recovery will not delete or retry".to_owned()
+    } else if lower.contains("partial deletion") || lower.contains("directory changed during") {
+        "some stored files may already be gone; the rest were kept for recovery".to_owned()
+    } else if lower.contains("still exists after deletion") {
+        "the stored files are still present; the holding record was kept".to_owned()
+    } else if lower.contains("could not delete") {
+        "the system refused to delete it".to_owned()
+    } else if lower.contains("payload path") {
+        "its stored location does not match the holding area".to_owned()
+    } else {
+        reason.chars().take(90).collect()
+    }
+}
+
+/// Plain-language label for an executor skip/failure reason.
+fn plain_skip_reason(reason: &str) -> String {
+    if reason.contains("changed since planning") {
+        "changed after you confirmed".to_owned()
+    } else if reason.contains("different filesystems") {
+        "on another filesystem than the safety storage".to_owned()
+    } else if reason.contains("changed") {
+        "changed since the scan".to_owned()
+    } else if reason.contains("no longer exists") {
+        "no longer there".to_owned()
+    } else if reason.contains("symlink") {
+        "became a link".to_owned()
+    } else {
+        reason.to_owned()
+    }
+}
+
+/// Home-relative display for a technical path (e.g. `~/…/payloads`).
+fn friendly_path_display(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && let Some(rest) = text.strip_prefix(&home)
+    {
+        return format!("~{rest}");
+    }
+    text
 }
 
 fn selected_volume(app: &App) -> Option<&crate::platform::VolumeInfo> {
@@ -1357,8 +2783,17 @@ fn render_advanced_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
 #[allow(clippy::too_many_lines)] // one holding-area layout
 fn render_holding(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let width = area.width;
+    let compact = area.height <= 16;
+    let header_height = if compact {
+        3
+    } else if app.quarantine_location().is_some() {
+        5
+    } else {
+        3
+    };
     let chunks = Layout::vertical([
-        Constraint::Length(2),
+        Constraint::Length(header_height),
         Constraint::Min(0),
         Constraint::Length(2),
     ])
@@ -1370,49 +2805,618 @@ fn render_holding(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .filter(|operation| operation.state == crate::quarantine::OperationState::Quarantined)
         .collect();
     let (count, bytes) = app.held_summary();
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled(
-                "HOLDING AREA",
-                Style::default()
-                    .fg(theme::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                if held.is_empty() {
-                    "Nothing is in the holding area.".to_owned()
+    let selected = if app.quarantine().is_confirming_purge() {
+        app.quarantine().pending_purge_ids().clone()
+    } else {
+        app.quarantine().selected_ids().clone()
+    };
+    let selected_items: Vec<&&crate::quarantine::OperationRecord> = held
+        .iter()
+        .filter(|operation| selected.contains(&operation.operation_id))
+        .collect();
+    let selected_bytes = selected_items.iter().fold(0_u64, |total, operation| {
+        total.saturating_add(crate::core::scan::primary_bytes(
+            operation.actual_bytes.unwrap_or(operation.expected_bytes),
+            operation.actual_allocated_bytes,
+        ))
+    });
+    let mut header_lines: Vec<Line<'static>> = vec![
+        Line::from(Span::styled(
+            "HOLDING AREA",
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            if held.is_empty() {
+                "Nothing is in the holding area.".to_owned()
+            } else {
+                format!(
+                    "{} item(s) · {} occupied — restorable or removable",
+                    super::guided::format_count(count),
+                    super::guided::format_size(bytes)
+                )
+            },
+            Style::default().fg(theme::MUTED),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "Selected: {} item(s) · {}",
+                super::guided::format_count(selected_items.len()),
+                super::guided::format_size(selected_bytes)
+            ),
+            Style::default().fg(theme::TEXT),
+        )),
+    ];
+    if !compact && let Some((path, same_fs)) = app.quarantine_location() {
+        header_lines.push(Line::from(Span::styled(
+            format!(
+                "Safety storage: {} — {}",
+                friendly_path_display(path),
+                if *same_fs {
+                    "same storage as your files, so it still uses disk space"
                 } else {
-                    format!(
-                        "{} item(s) · {} — nothing is deleted",
-                        super::guided::format_count(count),
-                        super::guided::format_size(bytes)
-                    )
-                },
-                Style::default().fg(theme::MUTED),
-            )),
-        ]),
-        chunks[0],
-    );
+                    "on another drive than your files"
+                }
+            ),
+            Style::default().fg(theme::MUTED),
+        )));
+        header_lines.push(Line::from(Span::styled(
+            format!(
+                "{} held here counts as disk usage until you permanently free it.",
+                super::guided::format_size(bytes)
+            ),
+            Style::default().fg(theme::MUTED),
+        )));
+    }
+    frame.render_widget(Paragraph::new(header_lines), chunks[0]);
 
     let mut body: Vec<Line<'static>> = Vec::new();
-    if let Some(error) = app.quarantine().error() {
+    if let Some(notice) = app.notice() {
         body.push(Line::from(Span::styled(
-            super::guided::plain_restore_error(error),
+            notice.to_owned(),
             Style::default().fg(theme::AMBER),
         )));
         body.push(Line::from(""));
     }
+    if let Some(error) = app.quarantine().error() {
+        let text: String = match app.quarantine().error_context() {
+            Some(crate::tui::cleanup::ActionError::Purge) => format!(
+                "Permanent removal could not start. {}",
+                plain_purge_error(error)
+            ),
+            Some(crate::tui::cleanup::ActionError::Recover) => {
+                "Recovery could not complete. Try again, or open details for technical information."
+                    .to_owned()
+            }
+            _ => super::guided::plain_restore_error(error).to_owned(),
+        };
+        for line in wrap_words(&text, usize::from(width)) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::AMBER),
+            )));
+        }
+        body.push(Line::from(""));
+    }
+    let recovery: Vec<&crate::quarantine::OperationRecord> = app
+        .quarantine()
+        .operations()
+        .iter()
+        .filter(|operation| operation.state == crate::quarantine::OperationState::RecoveryRequired)
+        .collect();
+    if !recovery.is_empty() && (!compact || app.quarantine().last_purge().is_none()) {
+        if compact {
+            body.push(Line::from(Span::styled(
+                truncate_chars(
+                    &if recovery.len() == 1 {
+                        "1 needs inspection; no auto action".to_owned()
+                    } else {
+                        format!(
+                            "{} need inspection; no auto action",
+                            super::guided::format_count(recovery.len())
+                        )
+                    },
+                    usize::from(width),
+                ),
+                Style::default().fg(theme::AMBER),
+            )));
+            if let Some(operation) = recovery.first() {
+                let reason = operation
+                    .message
+                    .as_deref()
+                    .map_or_else(|| "requires inspection".to_owned(), plain_purge_failure);
+                body.push(Line::from(Span::styled(
+                    truncate_chars(
+                        &format!("· {} — {}", operation.operation_id, reason),
+                        usize::from(width),
+                    ),
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+        } else {
+            body.push(Line::from(Span::styled(
+                format!(
+                    "{} item(s) need inspection after an interrupted operation:",
+                    super::guided::format_count(recovery.len())
+                ),
+                Style::default().fg(theme::AMBER),
+            )));
+            for operation in recovery.iter().take(3) {
+                let reason = operation
+                    .message
+                    .as_deref()
+                    .map_or_else(|| "requires inspection".to_owned(), plain_purge_failure);
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "· {} ({}) — {} (kept for recovery)",
+                        super::guided::friendly_location(&operation.original_path),
+                        operation.operation_id,
+                        truncate_chars(&reason, 72)
+                    ),
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+            body.push(Line::from(Span::styled(
+                "Recovery only inspects; it never deletes, retries, or finalizes automatically.",
+                Style::default().fg(theme::MUTED),
+            )));
+            body.push(Line::from(""));
+        }
+    }
+    if let Some(outcome) = app.quarantine().last_purge() {
+        let removed = outcome.removed.len();
+        let failures = &outcome.failures;
+        if compact {
+            let partial_any = failures.iter().any(|failure| failure.partial);
+            if removed == 0 && !failures.is_empty() {
+                body.push(Line::from(Span::styled(
+                    if partial_any {
+                        "REMOVAL DID NOT COMPLETE"
+                    } else {
+                        "NOTHING WAS PERMANENTLY REMOVED"
+                    },
+                    Style::default()
+                        .fg(theme::AMBER)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "{} item(s) {}; held/recovery kept.",
+                        super::guided::format_count(failures.len()),
+                        if partial_any {
+                            "not fully removed"
+                        } else {
+                            "refused"
+                        }
+                    ),
+                    Style::default().fg(theme::TEXT),
+                )));
+            } else {
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "Permanently removed {} item(s) · {} apparent",
+                        super::guided::format_count(removed),
+                        super::guided::format_size(outcome.removed_bytes)
+                    ),
+                    Style::default().fg(theme::GREEN),
+                )));
+            }
+            for failure in failures.iter().take(2) {
+                body.push(Line::from(Span::styled(
+                    truncate_chars(
+                        &format!(
+                            "· {} — {}",
+                            failure.operation_id,
+                            plain_purge_failure(&failure.reason)
+                        ),
+                        usize::from(width),
+                    ),
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+            if failures.len() > 2 {
+                body.push(Line::from(Span::styled(
+                    format!("· and {} more", failures.len() - 2),
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+            let partial_deleted = outcome.partially_deleted_bytes();
+            let unreconciled_deleted = outcome.unreconciled_deleted_bytes();
+            if partial_deleted > 0 || unreconciled_deleted > 0 {
+                let mut parts = Vec::new();
+                if partial_deleted > 0 {
+                    parts.push(format!(
+                        "{} deleted before stopping",
+                        super::guided::format_size(partial_deleted)
+                    ));
+                }
+                if unreconciled_deleted > 0 {
+                    parts.push(format!(
+                        "{} deleted (not finalized)",
+                        super::guided::format_size(unreconciled_deleted)
+                    ));
+                }
+                body.push(Line::from(Span::styled(
+                    truncate_chars(&parts.join(" · "), usize::from(width)),
+                    Style::default().fg(theme::AMBER),
+                )));
+            }
+            let storage = if removed == 0 && partial_deleted == 0 && unreconciled_deleted == 0 {
+                "No disk space reclaimed: nothing removed.".to_owned()
+            } else {
+                match outcome.free_delta() {
+                    Some(delta) if delta > 0 => format!(
+                        "Reclaimed: {} (measured)",
+                        super::guided::format_size(u64::try_from(delta).unwrap_or(0))
+                    ),
+                    Some(0) => "Reclaimed: 0 B (measured)".to_owned(),
+                    Some(delta) => format!(
+                        "Free space decreased by {}",
+                        super::guided::format_size(delta.unsigned_abs())
+                    ),
+                    None => "Reclaim measurement unavailable".to_owned(),
+                }
+            };
+            body.push(Line::from(Span::styled(
+                truncate_chars(&storage, usize::from(width)),
+                Style::default().fg(theme::MUTED),
+            )));
+            body.push(Line::from(""));
+        } else {
+            if removed == 0 && !failures.is_empty() {
+                let partial = failures.iter().any(|failure| failure.partial);
+                body.push(Line::from(Span::styled(
+                    if partial {
+                        "REMOVAL DID NOT COMPLETE"
+                    } else {
+                        "NOTHING WAS PERMANENTLY REMOVED"
+                    },
+                    Style::default()
+                        .fg(theme::AMBER)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                body.push(Line::from(Span::styled(
+                if partial {
+                    format!(
+                        "{} selected item(s) could not be fully removed; recovery records were kept.",
+                        super::guided::format_count(failures.len())
+                    )
+                } else {
+                    format!(
+                        "{} selected item(s) were refused; their stored files were kept.",
+                        super::guided::format_count(failures.len())
+                    )
+                },
+                Style::default().fg(theme::TEXT),
+            )));
+            } else {
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "Permanently removed {} item(s) · {} apparent size deleted from holding",
+                        super::guided::format_count(removed),
+                        super::guided::format_size(outcome.removed_bytes)
+                    ),
+                    Style::default().fg(theme::GREEN),
+                )));
+                if !failures.is_empty() {
+                    body.push(Line::from(Span::styled(
+                        format!(
+                            "{} selected item(s) could not be removed and stay in holding:",
+                            super::guided::format_count(failures.len())
+                        ),
+                        Style::default().fg(theme::AMBER),
+                    )));
+                }
+            }
+            for failure in failures.iter().take(5) {
+                let label = app
+                    .quarantine()
+                    .operations()
+                    .iter()
+                    .find(|operation| operation.operation_id == failure.operation_id)
+                    .map_or_else(
+                        || failure.operation_id.clone(),
+                        |operation| {
+                            format!(
+                                "{} ({})",
+                                super::guided::friendly_location(&operation.original_path),
+                                failure.operation_id
+                            )
+                        },
+                    );
+                let explanation = plain_purge_failure(&failure.reason);
+                let text = if failure.partial && failure.payload_remains {
+                    format!(
+                        "· {label} — partially deleted: {explanation}; recovery record kept, remaining files still stored"
+                    )
+                } else if failure.partial {
+                    format!("· {label} — could not be finalized: {explanation}")
+                } else if failure.payload_remains {
+                    format!("· {label} — {explanation}; stored files left in holding")
+                } else {
+                    format!("· {label} — {explanation}")
+                };
+                body.push(Line::from(Span::styled(
+                    text,
+                    Style::default().fg(theme::MUTED),
+                )));
+                if failure.deleted_bytes > 0 || failure.remaining_bytes.is_some_and(|left| left > 0)
+                {
+                    let mut parts = Vec::new();
+                    if failure.deleted_bytes > 0 {
+                        parts.push(format!(
+                            "{} apparent deleted{}",
+                            super::guided::format_size(failure.deleted_bytes),
+                            if failure.partial && !failure.payload_remains {
+                                " (not yet finalized)"
+                            } else {
+                                " before stopping"
+                            }
+                        ));
+                    }
+                    if let Some(left) = failure.remaining_bytes.filter(|left| *left > 0) {
+                        parts.push(format!(
+                            "{} apparent still stored",
+                            super::guided::format_size(left)
+                        ));
+                    }
+                    body.push(Line::from(Span::styled(
+                        format!("    {}", parts.join(" · ")),
+                        Style::default().fg(theme::MUTED),
+                    )));
+                }
+            }
+            if failures.len() > 5 {
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "· and {} more refused item(s)",
+                        super::guided::format_count(failures.len() - 5)
+                    ),
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+            if !outcome.reconciled.is_empty() {
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "{} removed item(s) had changed while held (an application kept writing); \
+                     the exact verified stored object was removed.",
+                        super::guided::format_count(outcome.reconciled.len())
+                    ),
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+            if !outcome.active_writers.is_empty() {
+                body.push(Line::from(Span::styled(
+                format!(
+                    "An application still had files open here (process {}); the verified stored \
+                     object was removed.",
+                    outcome
+                        .active_writers
+                        .iter()
+                        .map(std::string::ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                Style::default().fg(theme::AMBER),
+            )));
+            }
+            if outcome.writer_detection_incomplete {
+                body.push(Line::from(Span::styled(
+                    "Some running processes could not be inspected; open-file state is uncertain.",
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+            let partial_deleted = outcome.partially_deleted_bytes();
+            let unreconciled_deleted = outcome.unreconciled_deleted_bytes();
+            if removed == 0 && partial_deleted == 0 && unreconciled_deleted == 0 {
+                body.push(Line::from(Span::styled(
+                    "No disk space was reclaimed because nothing was removed.",
+                    Style::default().fg(theme::MUTED),
+                )));
+            } else {
+                if removed == 0 {
+                    let mut detail = String::from("No item was fully removed");
+                    if partial_deleted > 0 {
+                        detail.push_str("; ");
+                        detail.push_str(&super::guided::format_size(partial_deleted));
+                        detail.push_str(" apparent was deleted before stopping");
+                    }
+                    if unreconciled_deleted > 0 {
+                        detail.push_str("; ");
+                        detail.push_str(&super::guided::format_size(unreconciled_deleted));
+                        detail.push_str(
+                            " apparent was deleted but is not finalized in the holding list",
+                        );
+                    }
+                    body.push(Line::from(Span::styled(
+                        detail,
+                        Style::default().fg(theme::AMBER),
+                    )));
+                } else {
+                    if partial_deleted > 0 {
+                        body.push(Line::from(Span::styled(
+                            format!(
+                                "Additional {} apparent deleted before a failure stopped",
+                                super::guided::format_size(partial_deleted)
+                            ),
+                            Style::default().fg(theme::AMBER),
+                        )));
+                    }
+                    if unreconciled_deleted > 0 {
+                        body.push(Line::from(Span::styled(
+                        format!(
+                            "Additional {} apparent deleted but not finalized in the holding list",
+                            super::guided::format_size(unreconciled_deleted)
+                        ),
+                        Style::default().fg(theme::AMBER),
+                    )));
+                    }
+                }
+                match outcome.free_delta() {
+                    Some(delta) if delta > 0 => body.push(Line::from(Span::styled(
+                        format!(
+                            "Storage reclaimed: {} (measured free-space change)",
+                            super::guided::format_size(u64::try_from(delta).unwrap_or(0))
+                        ),
+                        Style::default().fg(theme::GREEN),
+                    ))),
+                    Some(0) => body.push(Line::from(Span::styled(
+                        "Storage reclaimed: 0 B (measured free-space change)",
+                        Style::default().fg(theme::MUTED),
+                    ))),
+                    Some(delta) => body.push(Line::from(Span::styled(
+                        format!(
+                            "Free space decreased by {} (measured)",
+                            super::guided::format_size(delta.unsigned_abs())
+                        ),
+                        Style::default().fg(theme::AMBER),
+                    ))),
+                    None => body.push(Line::from(Span::styled(
+                        "Storage reclaimed: measurement unavailable",
+                        Style::default().fg(theme::MUTED),
+                    ))),
+                }
+            }
+            body.push(Line::from(""));
+        }
+    }
+
     if held.is_empty() {
         body.push(Line::from(Span::styled(
-            "Moved items wait here. You can put them back whenever you want.",
+            "Moved items wait here. You can restore them whenever you want.",
+            Style::default().fg(theme::MUTED),
+        )));
+    } else if app.quarantine().is_confirming_purge() {
+        let approval = app.quarantine().pending_purge_approval();
+        let approval_count = approval.map_or(selected_items.len(), |a| a.operation_ids.len());
+        let total_apparent = approval.map_or(selected_bytes, |a| a.total_apparent_bytes);
+        body.push(Line::from(Span::styled(
+            format!(
+                "Permanently remove {} selected item(s)?",
+                super::guided::format_count(approval_count)
+            ),
+            Style::default()
+                .fg(theme::AMBER)
+                .add_modifier(Modifier::BOLD),
+        )));
+        body.push(Line::from(Span::styled(
+            if approval_count == 1 {
+                "Single-operation permanent removal — this exact operation only.".to_owned()
+            } else {
+                format!(
+                    "Batch permanent removal — exact batch of {} operations; nothing else is authorized.",
+                    super::guided::format_count(approval_count)
+                )
+            },
+            Style::default().fg(theme::AMBER),
+        )));
+        body.push(Line::from(Span::styled(
+            format!(
+                "Logical apparent: {} · Allocated: {}",
+                super::guided::format_size(total_apparent),
+                approval
+                    .and_then(|a| a.total_allocated_bytes)
+                    .map_or_else(|| "not measured".to_owned(), super::guided::format_size)
+            ),
+            Style::default().fg(theme::TEXT),
+        )));
+        if let Some(reservation) = app.quarantine().pending_reservation() {
+            body.push(Line::from(Span::styled(
+                format!(
+                    "Reserved: {} · {} · {} · session {}",
+                    reservation.reservation_id,
+                    reservation.reservation_type.as_str(),
+                    reservation.state.as_str(),
+                    reservation.session_id
+                ),
+                Style::default().fg(theme::MUTED),
+            )));
+        } else {
+            body.push(Line::from(Span::styled(
+                "Approval prepared — no durable reservation persisted in this context.",
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+        body.push(Line::from(Span::styled(
+            "Declining cancels this approval and releases any pending reservation.",
+            Style::default().fg(theme::MUTED),
+        )));
+        if let Some(approval) = approval {
+            for line in wrap_words(
+                &format!("Approval snapshot: {}", approval.approval_fingerprint),
+                usize::from(width),
+            ) {
+                body.push(Line::from(Span::styled(
+                    line,
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+        }
+        body.push(Line::from(Span::styled(
+            "These exact payloads will be permanently deleted; actual freed space is measured after removal.",
+            Style::default().fg(theme::TEXT),
+        )));
+        body.push(Line::from(""));
+        for item in selected_items.iter().take(10) {
+            body.push(Line::from(Span::styled(
+                format!(
+                    "· {} · {} · {}",
+                    item.operation_id,
+                    super::guided::friendly_location(&item.original_path),
+                    super::guided::format_size(item.actual_bytes.unwrap_or(item.expected_bytes))
+                ),
+                Style::default().fg(theme::TEXT),
+            )));
+            for line in wrap_words(
+                &format!("  original: {}", item.original_path.display()),
+                usize::from(width),
+            ) {
+                body.push(Line::from(Span::styled(
+                    line,
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+            for line in wrap_words(
+                &format!("  holding:  {}", item.payload_path.display()),
+                usize::from(width),
+            ) {
+                body.push(Line::from(Span::styled(
+                    line,
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+        }
+        if selected_items.len() > 10 {
+            body.push(Line::from(Span::styled(
+                format!(
+                    "· and {} more item(s)",
+                    super::guided::format_count(selected_items.len() - 10)
+                ),
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+        body.push(Line::from(""));
+        for line in wrap_words(
+            "This cannot be undone. These items will not be restorable after removal.",
+            usize::from(width),
+        ) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::AMBER),
+            )));
+        }
+        body.push(Line::from(""));
+        body.push(Line::from(Span::styled(
+            "Use permanent removal only when you are sure.",
             Style::default().fg(theme::MUTED),
         )));
     } else if app.quarantine().is_confirming_restore() {
-        let selected = app
+        let cursor = app
             .quarantine()
             .selected()
             .min(held.len().saturating_sub(1));
-        let item = held[selected];
+        let item = held[cursor];
         body.push(Line::from(Span::styled(
             "Put this item back?",
             Style::default()
@@ -1433,24 +3437,32 @@ fn render_holding(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Style::default().fg(theme::MUTED),
         )));
     } else {
-        let selected = app
+        let cursor = app
             .quarantine()
             .selected()
             .min(held.len().saturating_sub(1));
-        let visible = usize::from(chunks[1].height.saturating_sub(2)).max(1);
-        let offset = selected.saturating_sub(visible.saturating_sub(1));
+        let visible = usize::from(chunks[1].height.saturating_sub(3)).max(1);
+        let offset = cursor.saturating_sub(visible.saturating_sub(1));
         for (index, item) in held.iter().enumerate().skip(offset).take(visible) {
-            let marker = if index == selected { ">" } else { " " };
-            let color = if index == selected {
+            let marker = if index == cursor { ">" } else { " " };
+            let check = if selected.contains(&item.operation_id) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            let color = if index == cursor {
                 theme::ACCENT
             } else {
                 theme::TEXT
             };
+            let name_width = usize::from(width).saturating_sub(18).clamp(12, 64);
             body.push(Line::from(Span::styled(
                 format!(
-                    "{marker} Held item {} · {} · {}",
-                    index + 1,
-                    super::guided::friendly_location(&item.original_path),
+                    "{marker} {check} {:<name_width$} {:>10}",
+                    truncate_chars(
+                        super::guided::friendly_location(&item.original_path),
+                        name_width
+                    ),
                     super::guided::format_size(crate::core::scan::primary_bytes(
                         item.actual_bytes.unwrap_or(item.expected_bytes),
                         item.actual_allocated_bytes,
@@ -1460,18 +3472,34 @@ fn render_holding(frame: &mut Frame<'_>, app: &App, area: Rect) {
             )));
         }
         body.push(Line::from(""));
-        body.push(Line::from(Span::styled(
-            "Put back never overwrites an existing file.",
-            Style::default().fg(theme::MUTED),
-        )));
+        for line in wrap_words(
+            "Restore keeps the item. Permanently remove deletes it to free storage.",
+            usize::from(width),
+        ) {
+            body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(theme::MUTED),
+            )));
+        }
     }
     render_body(frame, body, chunks[1]);
 
-    if app.quarantine().is_confirming_restore() {
+    if app.quarantine().is_confirming_purge() {
         action_footer(
             frame,
             chunks[2],
-            if area.width < 60 {
+            if width < 60 {
+                "[Y] Remove permanently   [N] Cancel"
+            } else {
+                "[ Y ] Permanently remove selected     [ N ] Cancel"
+            },
+            "? help",
+        );
+    } else if app.quarantine().is_confirming_restore() {
+        action_footer(
+            frame,
+            chunks[2],
+            if width < 60 {
                 "[Y] Yes   [N] No"
             } else {
                 "[ Y ] Yes, put it back     [ N ] No"
@@ -1489,8 +3517,12 @@ fn render_holding(frame: &mut Frame<'_>, app: &App, area: Rect) {
         action_footer(
             frame,
             chunks[2],
-            "[ R ] Put back",
-            "esc back   ·   d details   ·   ? help",
+            if width < 60 {
+                "[ R ] Restore   [ P ] Remove selected"
+            } else {
+                "[ R ] Restore highlighted   [ P ] Permanently remove selected"
+            },
+            "space select   ·   A all   ·   N none   ·   esc back   ·   d details",
         );
     }
 }
@@ -1854,6 +3886,26 @@ fn context_shortcuts(app: &App) -> Vec<Shortcut> {
                     detail: "Open the technical list without changing anything.",
                 });
             }
+            shortcuts.push(Shortcut {
+                key: "i",
+                action: "check with AI",
+                detail: "After the scan, ask the AI model to investigate. It only looks; cleanup still needs your approval.",
+            });
+            shortcuts.push(Shortcut {
+                key: "m",
+                action: "AI settings",
+                detail: "Connect OpenRouter, choose a model, or remove the stored key.",
+            });
+            #[cfg(all(target_os = "linux", feature = "sqlite"))]
+            {
+                if app.opencode_status().recheckable() {
+                    shortcuts.push(Shortcut {
+                        key: "t",
+                        action: "check again",
+                        detail: "Re-check whether the OpenCode database is safe. Read-only.",
+                    });
+                }
+            }
         }
         View::Results => {
             if app.status().is_running() {
@@ -1976,23 +4028,98 @@ fn context_shortcuts(app: &App) -> Vec<Shortcut> {
             });
         }
         View::Summary => {
+            shortcuts.push(Shortcut {
+                key: "enter",
+                action: "review",
+                detail: "Open the safe cleanup review. Nothing is moved yet.",
+            });
+            shortcuts.push(Shortcut {
+                key: "r",
+                action: "rescan",
+                detail: "Run the read-only check again.",
+            });
+            #[cfg(all(target_os = "linux", feature = "sqlite"))]
+            {
+                if app.opencode_status().recheckable() {
+                    shortcuts.push(Shortcut {
+                        key: "t",
+                        action: "check again",
+                        detail: "Re-check whether the OpenCode database is safe. Read-only.",
+                    });
+                }
+            }
+            shortcuts.push(Shortcut {
+                key: "d",
+                action: "details",
+                detail: "Open the technical candidate list.",
+            });
+        }
+        View::OpenCode => {
+            shortcuts.push(Shortcut {
+                key: "enter",
+                action: "check or continue",
+                detail: "Re-check OpenCode access, open a project, or return from a result.",
+            });
+            shortcuts.push(Shortcut {
+                key: "space",
+                action: "select",
+                detail: "Toggle a project's eligible conversations or one conversation.",
+            });
+            shortcuts.push(Shortcut {
+                key: "r",
+                action: "review",
+                detail: "Review the exact selected conversations and potential recovery.",
+            });
+            shortcuts.push(Shortcut {
+                key: "esc",
+                action: "back",
+                detail: "Return to the project list, or leave OpenCode cleanup.",
+            });
+        }
+        View::Why => {
+            shortcuts.push(Shortcut {
+                key: "j/k",
+                action: "switch category",
+                detail: "Look at the plain-language explanation for another category.",
+            });
+            #[cfg(all(target_os = "linux", feature = "sqlite"))]
+            {
+                if app.opencode_status().available {
+                    shortcuts.push(Shortcut {
+                        key: "t",
+                        action: "check again",
+                        detail: "Re-check whether the OpenCode database is safe. Read-only.",
+                    });
+                }
+            }
+            shortcuts.push(Shortcut {
+                key: "esc",
+                action: "back",
+                detail: "Return to the previous screen.",
+            });
+        }
+        View::Review => {
             if app.plan().is_confirming() {
                 shortcuts.push(Shortcut {
                     key: "y/n",
                     action: "confirm/cancel",
                     detail: "Approve or decline the exact cleanup scope shown on screen.",
                 });
-            } else if app.plan().plan().is_some() {
-                shortcuts.push(Shortcut {
-                    key: "enter",
-                    action: "confirm",
-                    detail: "Review the explicit cleanup confirmation.",
-                });
             } else {
+                shortcuts.push(Shortcut {
+                    key: "space",
+                    action: "select",
+                    detail: "Toggle the highlighted safe category.",
+                });
+                shortcuts.push(Shortcut {
+                    key: "a/n",
+                    action: "all/none",
+                    detail: "Select every safe category or clear the selection.",
+                });
                 shortcuts.push(Shortcut {
                     key: "enter",
                     action: "clean",
-                    detail: "Prepare a plan from safe items and show the confirmation.",
+                    detail: "Prepare the selected safe items and show the confirmation.",
                 });
             }
             shortcuts.push(Shortcut {
@@ -2030,6 +4157,45 @@ fn context_shortcuts(app: &App) -> Vec<Shortcut> {
                 detail: "Move through held items.",
             });
         }
+        View::AiSettings => {
+            shortcuts.push(Shortcut {
+                key: "enter",
+                action: "use model",
+                detail: "Save the highlighted model as your AI model.",
+            });
+            shortcuts.push(Shortcut {
+                key: "t",
+                action: "test connection",
+                detail: "Check the stored key and model without running an investigation.",
+            });
+            shortcuts.push(Shortcut {
+                key: "r",
+                action: "replace key",
+                detail: "Test a new key first; the saved key only changes after a successful test.",
+            });
+            shortcuts.push(Shortcut {
+                key: "x",
+                action: "disconnect",
+                detail: "Remove the stored key. Your model choice and history are kept.",
+            });
+        }
+        View::Agent => {
+            shortcuts.push(Shortcut {
+                key: "c",
+                action: "cancel",
+                detail: "Stop the AI investigation. The deterministic scan is unaffected.",
+            });
+            shortcuts.push(Shortcut {
+                key: "d",
+                action: "details",
+                detail: "Show raw checks, evidence and the AI's final text.",
+            });
+            shortcuts.push(Shortcut {
+                key: "r",
+                action: "open review",
+                detail: "Open the deterministic cleanup review. Nothing is cleaned by the AI.",
+            });
+        }
         View::Sqlite => {
             shortcuts.push(Shortcut {
                 key: "u",
@@ -2043,7 +4209,7 @@ fn context_shortcuts(app: &App) -> Vec<Shortcut> {
             });
         }
     }
-    if !matches!(app.view(), View::Summary | View::Outcome) {
+    if !matches!(app.view(), View::Summary | View::Review | View::Outcome) {
         shortcuts.push(Shortcut {
             key: "tab",
             action: "next",
@@ -2105,7 +4271,13 @@ fn render_workflow(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let current = match app.view() {
         View::Overview | View::Results | View::Sqlite => 0,
         View::Discovery if plan_done => 2,
-        View::Discovery | View::Summary => 1,
+        View::Discovery
+        | View::Summary
+        | View::Review
+        | View::Why
+        | View::OpenCode
+        | View::AiSettings
+        | View::Agent => 1,
         View::Quarantine if any_quarantined(app) => 4,
         View::Quarantine | View::Outcome | View::Holding => 3,
     };
@@ -2169,18 +4341,33 @@ fn render_workflow(frame: &mut Frame<'_>, area: Rect, app: &App) {
 fn guided_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
     match app.view() {
         View::Summary => vec![
-            ("enter", "move safe items to the holding area"),
-            ("y", "yes, move the listed items"),
-            ("n", "no, go back"),
-            ("s", "check again"),
+            ("enter", "review safe cleanup"),
+            ("r", "rescan"),
             ("d", "details"),
+            ("esc", "back"),
             ("q", "quit"),
         ],
-        View::Overview if app.discovery().report().is_some() => vec![
-            ("enter", "move safe items to the holding area"),
-            ("y", "yes, move the listed items"),
-            ("n", "no, go back"),
-            ("s", "check again"),
+        View::OpenCode => vec![
+            ("enter", "check again / open project / finish"),
+            ("space", "select project or conversation"),
+            ("a/n", "select all / none"),
+            ("r", "review selected"),
+            ("v", "optimize database (review only)"),
+            ("esc", "back"),
+            ("q", "quit"),
+        ],
+        View::Why => vec![
+            ("j/k", "switch category"),
+            ("esc", "back"),
+            ("? help", "help"),
+            ("q", "quit"),
+        ],
+        View::Review => vec![
+            ("space", "select or deselect the highlighted safe category"),
+            ("a", "select all safe categories"),
+            ("n", "select none"),
+            ("enter", "clean selected"),
+            ("esc", "back"),
             ("d", "details"),
             ("q", "quit"),
         ],
@@ -2188,6 +4375,21 @@ fn guided_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
             ("enter", "done"),
             ("r", "put items back"),
             ("d", "details"),
+            ("q", "quit"),
+        ],
+        View::AiSettings => vec![
+            ("enter", "use this model"),
+            ("t", "test connection"),
+            ("r", "replace key"),
+            ("x", "disconnect"),
+            ("esc", "back"),
+            ("q", "quit"),
+        ],
+        View::Agent => vec![
+            ("c", "cancel the AI check"),
+            ("d", "show details"),
+            ("r", "open cleanup review"),
+            ("enter", "back to overview"),
             ("q", "quit"),
         ],
         View::Holding => vec![
@@ -2342,7 +4544,13 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 |report| report.summary.root.display().to_string(),
             ),
         ),
-        View::Summary | View::Outcome => {
+        View::Summary
+        | View::Review
+        | View::Why
+        | View::OpenCode
+        | View::Outcome
+        | View::AiSettings
+        | View::Agent => {
             if app.plan().status().is_running() || app.plan().report().is_some() {
                 (
                     app.plan().status(),
@@ -3268,6 +5476,9 @@ fn render_quarantine_summary(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 #[allow(clippy::too_many_lines)] // one bounded table and detail panel
 fn render_quarantine_list(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    // The technical quarantine view lists every manifest record (including
+    // ones needing attention); the highlight follows the held-item cursor
+    // so it always points at the operation the actions would target.
     let operations = app.quarantine().operations();
     if operations.is_empty() {
         frame.render_widget(
@@ -3282,7 +5493,16 @@ fn render_quarantine_list(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 
     let visible = usize::from(area.height.saturating_sub(3)).max(1);
-    let selected = app.quarantine().selected().min(operations.len() - 1);
+    let selected = app
+        .quarantine()
+        .selected_operation()
+        .and_then(|current| {
+            operations
+                .iter()
+                .position(|operation| operation.operation_id == current.operation_id)
+        })
+        .unwrap_or(0)
+        .min(operations.len() - 1);
     let offset = selected.saturating_sub(visible - 1);
 
     let rows: Vec<Row<'_>> = operations
@@ -3724,6 +5944,445 @@ mod tests {
         }
     }
 
+    /// Manifest with closed records interleaved before two held items,
+    /// matching a real holding area after earlier skipped runs.
+    #[derive(Debug, Default)]
+    struct MixedHoldingCleanup {
+        restored: std::sync::Mutex<Vec<String>>,
+        purged: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl CleanupService for MixedHoldingCleanup {
+        fn build(
+            &self,
+            discovery: &DiscoveryReport,
+            selected: Option<&[String]>,
+            approved_review_ids: &[String],
+        ) -> Result<PlanOutcome, String> {
+            ImmediateCleanup.build(discovery, selected, approved_review_ids)
+        }
+        fn execute(&self, plan: &PlanRecord) -> Result<CleanupSession, String> {
+            ImmediateCleanup.execute(plan)
+        }
+        fn list(&self) -> Result<Vec<OperationRecord>, String> {
+            let record = |id: &str, bytes: u64, state: OperationState| OperationRecord {
+                operation_id: id.to_owned(),
+                candidate_id: format!("cf-{id}"),
+                plan_id: Some("plan-ui".to_owned()),
+                plan_root: None,
+                original_path: std::path::PathBuf::from(format!("/home/dev/{id}")),
+                payload_path: std::path::PathBuf::from(format!(
+                    "/data/quarantine/payloads/{id}/item"
+                )),
+                device: 1,
+                inode: 2,
+                source_kind: SourceKind::Directory,
+                expected_bytes: bytes,
+                actual_bytes: Some(bytes),
+                actual_allocated_bytes: None,
+                actual_files: Some(1),
+                actual_directories: Some(1),
+                created_at_unix_ms: 1,
+                updated_at_unix_ms: 1,
+                recovery_from: None,
+                purge_started: false,
+                mount_id: None,
+                birth_time_secs: None,
+                birth_time_nanos: None,
+                state,
+                message: None,
+            };
+            Ok(vec![
+                record("op-failed", 10, OperationState::Failed),
+                record("op-a", 100, OperationState::Quarantined),
+                record("op-b", 200, OperationState::Quarantined),
+            ])
+        }
+        fn restore(&self, operation_id: &str) -> Result<RestoreOutcome, String> {
+            self.restored
+                .lock()
+                .expect("lock")
+                .push(operation_id.to_owned());
+            Ok(RestoreOutcome {
+                operation_id: operation_id.to_owned(),
+                restored_path: std::path::PathBuf::from("/home/dev/x"),
+                apparent_bytes: Some(1),
+                allocated_bytes: None,
+            })
+        }
+        fn recover(&self) -> Result<RecoveryReport, String> {
+            Ok(RecoveryReport {
+                changed: false,
+                reconciled: Vec::new(),
+                unresolved: Vec::new(),
+                orphans: Vec::new(),
+                purged: Vec::new(),
+            })
+        }
+        fn purge(
+            &self,
+            operation_ids: &[String],
+            approved: &[String],
+        ) -> Result<crate::quarantine::PurgeOutcome, String> {
+            if operation_ids != approved {
+                return Err("approval mismatch".to_owned());
+            }
+            self.purged
+                .lock()
+                .expect("lock")
+                .extend(operation_ids.iter().cloned());
+            Ok(crate::quarantine::PurgeOutcome {
+                removed: operation_ids.to_vec(),
+                removed_bytes: 300,
+                free_before: Some(1),
+                free_after: Some(301),
+                failures: Vec::new(),
+                reconciled: Vec::new(),
+                active_writers: Vec::new(),
+                writer_detection_incomplete: false,
+            })
+        }
+    }
+
+    fn mixed_holding_app() -> App {
+        let discovery_state = DiscoveryState::new(
+            Box::new(Arc::new(ImmediateDiscovery {
+                report: discovery_report(),
+            })),
+            Ok(DiscoveryRequest::default()),
+        );
+        let cleanup: Arc<dyn CleanupService> = Arc::new(MixedHoldingCleanup::default());
+        let mut app = App::new(
+            Box::new(Arc::new(ImmediateService {
+                report: ScanReport {
+                    summary: summary(),
+                    volumes: vec![volume()],
+                },
+            })),
+            vec![volume()],
+            Ok(ScanRequest::new(std::env::temp_dir())),
+        )
+        .with_discovery(discovery_state)
+        .with_cleanup(
+            PlanState::new(Arc::clone(&cleanup)),
+            QuarantineState::new(cleanup),
+        );
+        app.discovery_mut().start();
+        app.poll();
+        app.on_key(key(crossterm::event::KeyCode::Char('r')));
+        app
+    }
+
+    /// Cleanup service whose executor rejects every item (zero bytes moved).
+    #[derive(Debug)]
+    struct ZeroMoveCleanup;
+
+    impl CleanupService for ZeroMoveCleanup {
+        fn build(
+            &self,
+            discovery: &DiscoveryReport,
+            selected: Option<&[String]>,
+            approved_review_ids: &[String],
+        ) -> Result<PlanOutcome, String> {
+            ImmediateCleanup.build(discovery, selected, approved_review_ids)
+        }
+        fn execute(&self, plan: &PlanRecord) -> Result<CleanupSession, String> {
+            let (sender, outcome) = mpsc::channel();
+            let operations: Vec<crate::executor::OperationOutcome> = plan
+                .candidates
+                .iter()
+                .map(|candidate| crate::executor::OperationOutcome {
+                    candidate_id: candidate.candidate_id.clone(),
+                    path: std::path::PathBuf::from(&candidate.path),
+                    status: crate::executor::OperationStatus::Skipped {
+                        reason: "directory contents changed since planning".to_owned(),
+                    },
+                    detail: crate::executor::OperationDetail {
+                        planned_bytes: candidate.apparent_size,
+                        plan_fingerprint: Some("plan-fp-0001".to_owned()),
+                        executor_fingerprint: Some("exec-fp-0002".to_owned()),
+                        reason_code: Some("fingerprint_changed".to_owned()),
+                        renamed: false,
+                    },
+                })
+                .collect();
+            let report = crate::executor::ExecutionReport {
+                plan_id: plan.plan_id.clone(),
+                operations,
+                quarantined_apparent_bytes: 0,
+                quarantined_allocated_bytes: Some(0),
+                failed: 0,
+                started_unix_ms: 0,
+                finished_unix_ms: 1,
+                duration_ms: 1,
+            };
+            let _sent = sender.send(Ok(super::super::cleanup::ExecutionOutcome {
+                report,
+                free_before: Some(1_000_000),
+                free_after: Some(1_000_000),
+            }));
+            Ok(CleanupSession {
+                outcome,
+                cancellation: crate::core::scan::CancellationToken::new(),
+                handle: None,
+            })
+        }
+        fn list(&self) -> Result<Vec<OperationRecord>, String> {
+            Ok(Vec::new())
+        }
+        fn restore(&self, _operation_id: &str) -> Result<RestoreOutcome, String> {
+            Err("nothing held".to_owned())
+        }
+        fn recover(&self) -> Result<RecoveryReport, String> {
+            Ok(RecoveryReport {
+                changed: false,
+                reconciled: Vec::new(),
+                unresolved: Vec::new(),
+                orphans: Vec::new(),
+                purged: Vec::new(),
+            })
+        }
+    }
+
+    fn zero_move_app() -> App {
+        let state = DiscoveryState::new(
+            Box::new(Arc::new(ImmediateDiscovery {
+                report: discovery_report(),
+            })),
+            Ok(DiscoveryRequest::default()),
+        );
+        let cleanup: Arc<dyn CleanupService> = Arc::new(ZeroMoveCleanup);
+        let mut app = App::new(
+            Box::new(Arc::new(ImmediateService {
+                report: ScanReport {
+                    summary: summary(),
+                    volumes: vec![volume()],
+                },
+            })),
+            vec![volume()],
+            Ok(ScanRequest::new(std::env::temp_dir())),
+        )
+        .with_discovery(state)
+        .with_cleanup(
+            PlanState::new(Arc::clone(&cleanup)),
+            QuarantineState::new(cleanup),
+        );
+        app.discovery_mut().start();
+        app.poll();
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        for _ in 0..100 {
+            app.poll();
+            if app.plan().is_confirming() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.on_key(key(crossterm::event::KeyCode::Char('y')));
+        for _ in 0..100 {
+            app.poll();
+            if app.view() == crate::tui::app::View::Outcome {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app
+    }
+
+    /// Stateful holding service: purge deletes selected records from its
+    /// manifest (optionally failing some ids), restore records the call.
+    #[derive(Debug)]
+    struct StatefulHolding {
+        ops: std::sync::Mutex<Vec<OperationRecord>>,
+        fail_ids: std::sync::Mutex<Vec<String>>,
+        reconcile_ids: std::sync::Mutex<Vec<String>>,
+        writers: std::sync::Mutex<Vec<u32>>,
+        writer_detection_incomplete: bool,
+        restore_calls: std::sync::Mutex<Vec<String>>,
+        purge_calls: std::sync::Mutex<Vec<Vec<String>>>,
+        forced_outcome: std::sync::Mutex<Option<crate::quarantine::PurgeOutcome>>,
+    }
+
+    impl StatefulHolding {
+        fn new(held: &[(&str, u64)], failed: &[(&str, u64)]) -> Self {
+            let record = |id: &str, bytes: u64, state: OperationState| OperationRecord {
+                operation_id: id.to_owned(),
+                candidate_id: format!("cf-{id}"),
+                plan_id: Some("plan-ui".to_owned()),
+                plan_root: None,
+                original_path: std::path::PathBuf::from(format!("/home/dev/{id}")),
+                payload_path: std::path::PathBuf::from(format!(
+                    "/data/quarantine/payloads/{id}/item"
+                )),
+                device: 1,
+                inode: 2,
+                source_kind: SourceKind::Directory,
+                expected_bytes: bytes,
+                actual_bytes: Some(bytes),
+                actual_allocated_bytes: None,
+                actual_files: Some(1),
+                actual_directories: Some(1),
+                created_at_unix_ms: 1,
+                updated_at_unix_ms: 1,
+                recovery_from: None,
+                purge_started: false,
+                mount_id: None,
+                birth_time_secs: None,
+                birth_time_nanos: None,
+                state,
+                message: None,
+            };
+            let mut ops = Vec::new();
+            for (id, bytes) in failed {
+                ops.push(record(id, *bytes, OperationState::Failed));
+            }
+            for (id, bytes) in held {
+                ops.push(record(id, *bytes, OperationState::Quarantined));
+            }
+            Self {
+                ops: std::sync::Mutex::new(ops),
+                fail_ids: std::sync::Mutex::new(Vec::new()),
+                reconcile_ids: std::sync::Mutex::new(Vec::new()),
+                writers: std::sync::Mutex::new(Vec::new()),
+                writer_detection_incomplete: false,
+                restore_calls: std::sync::Mutex::new(Vec::new()),
+                purge_calls: std::sync::Mutex::new(Vec::new()),
+                forced_outcome: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    impl CleanupService for StatefulHolding {
+        fn build(
+            &self,
+            discovery: &DiscoveryReport,
+            selected: Option<&[String]>,
+            approved_review_ids: &[String],
+        ) -> Result<PlanOutcome, String> {
+            ImmediateCleanup.build(discovery, selected, approved_review_ids)
+        }
+        fn execute(&self, plan: &PlanRecord) -> Result<CleanupSession, String> {
+            ImmediateCleanup.execute(plan)
+        }
+        fn list(&self) -> Result<Vec<OperationRecord>, String> {
+            Ok(self.ops.lock().expect("lock").clone())
+        }
+        fn restore(&self, operation_id: &str) -> Result<RestoreOutcome, String> {
+            self.restore_calls
+                .lock()
+                .expect("lock")
+                .push(operation_id.to_owned());
+            Err("restore should not be called by purge".to_owned())
+        }
+        fn recover(&self) -> Result<RecoveryReport, String> {
+            Ok(RecoveryReport {
+                changed: false,
+                reconciled: Vec::new(),
+                unresolved: Vec::new(),
+                orphans: Vec::new(),
+                purged: Vec::new(),
+            })
+        }
+        fn purge(
+            &self,
+            operation_ids: &[String],
+            approved: &[String],
+        ) -> Result<crate::quarantine::PurgeOutcome, String> {
+            if operation_ids != approved {
+                return Err("approval mismatch".to_owned());
+            }
+            self.purge_calls
+                .lock()
+                .expect("lock")
+                .push(operation_ids.to_vec());
+            if let Some(outcome) = self.forced_outcome.lock().expect("lock").clone() {
+                return Ok(outcome);
+            }
+            let fail = self.fail_ids.lock().expect("lock").clone();
+            let reconcile = self.reconcile_ids.lock().expect("lock").clone();
+            let mut ops = self.ops.lock().expect("lock");
+            let mut removed = Vec::new();
+            let mut removed_bytes = 0_u64;
+            let mut failures = Vec::new();
+            let mut reconciled = Vec::new();
+            for id in operation_ids {
+                if fail.contains(id) {
+                    failures.push(crate::quarantine::PurgeFailure {
+                        operation_id: id.clone(),
+                        reason: "stored object identity no longer matches the record".to_owned(),
+                        partial: false,
+                        payload_remains: true,
+                        remaining_bytes: None,
+                        deleted_bytes: 0,
+                    });
+                    continue;
+                }
+                if let Some(index) = ops.iter().position(|op| &op.operation_id == id) {
+                    let record = ops.remove(index);
+                    removed_bytes += record.actual_bytes.unwrap_or(0);
+                    if reconcile.contains(id) {
+                        reconciled.push(crate::quarantine::PurgeReconciliation {
+                            operation_id: id.clone(),
+                            recorded_bytes: record.actual_bytes.unwrap_or(0),
+                            measured_bytes: record.actual_bytes.unwrap_or(0) + 2772,
+                        });
+                    }
+                    removed.push(id.clone());
+                } else {
+                    failures.push(crate::quarantine::PurgeFailure {
+                        operation_id: id.clone(),
+                        reason: "no longer in the holding manifest".to_owned(),
+                        partial: false,
+                        payload_remains: false,
+                        remaining_bytes: None,
+                        deleted_bytes: 0,
+                    });
+                }
+            }
+            Ok(crate::quarantine::PurgeOutcome {
+                removed,
+                removed_bytes,
+                free_before: Some(1_000),
+                free_after: Some(1_000 + removed_bytes),
+                failures,
+                reconciled,
+                active_writers: self.writers.lock().expect("lock").clone(),
+                writer_detection_incomplete: self.writer_detection_incomplete,
+            })
+        }
+    }
+
+    fn stateful_holding_app(service: Arc<StatefulHolding>, fail: &[&str]) -> App {
+        *service.fail_ids.lock().expect("lock") = fail.iter().map(|id| (*id).to_owned()).collect();
+        let discovery_state = DiscoveryState::new(
+            Box::new(Arc::new(ImmediateDiscovery {
+                report: discovery_report(),
+            })),
+            Ok(DiscoveryRequest::default()),
+        );
+        let cleanup: Arc<dyn CleanupService> = service;
+        let mut app = App::new(
+            Box::new(Arc::new(ImmediateService {
+                report: ScanReport {
+                    summary: summary(),
+                    volumes: vec![volume()],
+                },
+            })),
+            vec![volume()],
+            Ok(ScanRequest::new(std::env::temp_dir())),
+        )
+        .with_discovery(discovery_state)
+        .with_cleanup(
+            PlanState::new(Arc::clone(&cleanup)),
+            QuarantineState::new(cleanup),
+        );
+        app.discovery_mut().start();
+        app.poll();
+        app.on_key(key(crossterm::event::KeyCode::Char('r')));
+        app
+    }
+
     /// Cleanup service with a canned plan and one quarantined operation.
     #[derive(Debug)]
     struct ImmediateCleanup;
@@ -3733,15 +6392,20 @@ mod tests {
             &self,
             discovery: &DiscoveryReport,
             selected: Option<&[String]>,
+            approved_review_ids: &[String],
         ) -> Result<PlanOutcome, String> {
             let wanted: std::collections::HashSet<&str> = selected
                 .map(|ids| ids.iter().map(String::as_str).collect())
                 .unwrap_or_default();
+            let approved: std::collections::HashSet<&str> =
+                approved_review_ids.iter().map(String::as_str).collect();
             let candidates: Vec<PlanCandidate> = discovery
                 .candidates
                 .iter()
                 .filter(|candidate| {
-                    candidate.eligibility == CleanupEligibility::PlanningEligible
+                    (candidate.eligibility == CleanupEligibility::PlanningEligible
+                        || (candidate.eligibility == CleanupEligibility::ReviewRequired
+                            && approved.contains(candidate.id.as_str())))
                         && (wanted.is_empty() || wanted.contains(candidate.id.as_str()))
                 })
                 .map(|candidate| PlanCandidate {
@@ -3793,9 +6457,14 @@ mod tests {
                     .candidates
                     .iter()
                     .filter(|candidate| {
-                        candidate.eligibility != CleanupEligibility::PlanningEligible
+                        candidate.eligibility == CleanupEligibility::Protected
+                            || (candidate.eligibility == CleanupEligibility::ReviewRequired
+                                && !approved.contains(candidate.id.as_str()))
                     })
                     .count(),
+                excluded_summary: Vec::new(),
+                excluded_items: Vec::new(),
+                excluded_bytes: 0,
                 unknown: 0,
                 destination: "/data/holding/payloads".to_owned(),
             })
@@ -3806,14 +6475,26 @@ mod tests {
             let mut operations: Vec<crate::executor::OperationOutcome> = plan
                 .candidates
                 .iter()
-                .map(|candidate| crate::executor::OperationOutcome {
+                .enumerate()
+                .map(|(index, candidate)| crate::executor::OperationOutcome {
                     candidate_id: candidate.candidate_id.clone(),
                     path: std::path::PathBuf::from(&candidate.path),
                     status: crate::executor::OperationStatus::Quarantined {
-                        operation_id: format!("op-{}", candidate.candidate_id),
+                        // First item shares the canned list() id so the
+                        // outcome -> holding preselection is testable.
+                        operation_id: if index == 0 {
+                            "op-ui".to_owned()
+                        } else {
+                            format!("op-{}", candidate.candidate_id)
+                        },
                         apparent_bytes: Some(candidate.apparent_size),
                         allocated_bytes: candidate.allocated_size,
                         expected_bytes: candidate.apparent_size,
+                    },
+                    detail: crate::executor::OperationDetail {
+                        planned_bytes: candidate.apparent_size,
+                        renamed: true,
+                        ..crate::executor::OperationDetail::default()
                     },
                 })
                 .collect();
@@ -3821,7 +6502,14 @@ mod tests {
                 candidate_id: "cf-attention".to_owned(),
                 path: std::path::PathBuf::from("/home/dev/needs-a-look"),
                 status: crate::executor::OperationStatus::Skipped {
-                    reason: "directory contents changed".to_owned(),
+                    reason: "directory contents changed since planning".to_owned(),
+                },
+                detail: crate::executor::OperationDetail {
+                    planned_bytes: 1024,
+                    plan_fingerprint: Some("plan-fp".to_owned()),
+                    executor_fingerprint: Some("exec-fp".to_owned()),
+                    reason_code: Some("fingerprint_changed".to_owned()),
+                    renamed: false,
                 },
             });
             let report = crate::executor::ExecutionReport {
@@ -3865,6 +6553,10 @@ mod tests {
                 created_at_unix_ms: 1,
                 updated_at_unix_ms: 1,
                 recovery_from: None,
+                purge_started: false,
+                mount_id: None,
+                birth_time_secs: None,
+                birth_time_nanos: None,
                 state: OperationState::Quarantined,
                 message: None,
             }])
@@ -3879,12 +6571,34 @@ mod tests {
             })
         }
 
+        fn purge(
+            &self,
+            operation_ids: &[String],
+            approved: &[String],
+        ) -> Result<crate::quarantine::PurgeOutcome, String> {
+            if operation_ids != approved {
+                return Err("approval mismatch".to_owned());
+            }
+            let removed_bytes = 2048 * u64::try_from(operation_ids.len()).unwrap_or(0);
+            Ok(crate::quarantine::PurgeOutcome {
+                removed: operation_ids.to_vec(),
+                removed_bytes,
+                free_before: Some(1_000_000),
+                free_after: Some(1_000_000 + removed_bytes),
+                failures: Vec::new(),
+                reconciled: Vec::new(),
+                active_writers: Vec::new(),
+                writer_detection_incomplete: false,
+            })
+        }
+
         fn recover(&self) -> Result<RecoveryReport, String> {
             Ok(RecoveryReport {
                 changed: false,
                 reconciled: Vec::new(),
                 unresolved: Vec::new(),
                 orphans: Vec::new(),
+                purged: Vec::new(),
             })
         }
     }
@@ -3997,6 +6711,88 @@ mod tests {
             duration_ms: 1,
             cancelled: false,
         }
+    }
+
+    /// Cleanup service whose planner excludes everything (empty plan).
+    #[derive(Debug)]
+    struct EmptyPlanCleanup;
+
+    impl CleanupService for EmptyPlanCleanup {
+        fn build(
+            &self,
+            _discovery: &DiscoveryReport,
+            _selected: Option<&[String]>,
+            _approved_review_ids: &[String],
+        ) -> Result<PlanOutcome, String> {
+            Ok(PlanOutcome {
+                plan: None,
+                excluded: 2,
+                excluded_summary: vec![
+                    "changed since the scan: 1 item(s)".to_owned(),
+                    "on another filesystem than the safety storage: 1 item(s)".to_owned(),
+                ],
+                excluded_items: vec![
+                    (
+                        "/home/dev/.cache".to_owned(),
+                        "changed since the scan".to_owned(),
+                        6_400_000_000,
+                    ),
+                    (
+                        "/home/dev/.npm".to_owned(),
+                        "on another filesystem than the safety storage".to_owned(),
+                        100_000_000,
+                    ),
+                ],
+                excluded_bytes: 6_500_000_000,
+                unknown: 0,
+                destination: "/data/holding/payloads".to_owned(),
+            })
+        }
+        fn execute(&self, _plan: &PlanRecord) -> Result<CleanupSession, String> {
+            Err("no plan".to_owned())
+        }
+        fn list(&self) -> Result<Vec<OperationRecord>, String> {
+            Ok(Vec::new())
+        }
+        fn restore(&self, _operation_id: &str) -> Result<RestoreOutcome, String> {
+            Err("nothing held".to_owned())
+        }
+        fn recover(&self) -> Result<RecoveryReport, String> {
+            Ok(RecoveryReport {
+                changed: false,
+                reconciled: Vec::new(),
+                unresolved: Vec::new(),
+                orphans: Vec::new(),
+                purged: Vec::new(),
+            })
+        }
+    }
+
+    fn grouped_app_with(cleanup: Arc<dyn CleanupService>) -> App {
+        let state = DiscoveryState::new(
+            Box::new(Arc::new(ImmediateDiscovery {
+                report: grouped_report(),
+            })),
+            Ok(DiscoveryRequest::default()),
+        );
+        let mut app = App::new(
+            Box::new(Arc::new(ImmediateService {
+                report: ScanReport {
+                    summary: summary(),
+                    volumes: vec![volume()],
+                },
+            })),
+            vec![volume()],
+            Ok(ScanRequest::new(std::env::temp_dir())),
+        )
+        .with_discovery(state)
+        .with_cleanup(
+            PlanState::new(Arc::clone(&cleanup)),
+            QuarantineState::new(cleanup),
+        );
+        app.discovery_mut().start();
+        app.poll();
+        app
     }
 
     fn grouped_app() -> App {
@@ -4141,9 +6937,7 @@ mod tests {
     }
 
     fn table_summary_app() -> App {
-        let mut app = table_app();
-        app.set_view(crate::tui::app::View::Summary);
-        app
+        table_app()
     }
 
     fn zero_app() -> App {
@@ -4326,6 +7120,7 @@ mod tests {
             &self,
             _discovery: &DiscoveryReport,
             _selected: Option<&[String]>,
+            _approved_review_ids: &[String],
         ) -> Result<PlanOutcome, String> {
             Err("not available".to_owned())
         }
@@ -4355,6 +7150,10 @@ mod tests {
                 state: OperationState::RecoveryRequired,
                 message: Some("both the payload and the original path exist".to_owned()),
                 recovery_from: Some(OperationState::Quarantined),
+                purge_started: false,
+                mount_id: None,
+                birth_time_secs: None,
+                birth_time_nanos: None,
             }])
         }
         fn restore(&self, _operation_id: &str) -> Result<RestoreOutcome, String> {
@@ -4366,6 +7165,7 @@ mod tests {
                 reconciled: Vec::new(),
                 unresolved: Vec::new(),
                 orphans: Vec::new(),
+                purged: Vec::new(),
             })
         }
     }
@@ -4414,16 +7214,15 @@ mod tests {
     #[test]
     fn dashboard_renders_titles_and_volumes() {
         let text = draw(&idle_app(), 110, 32);
+        assert!(text.contains("Free up space. Stay in control."), "{text}");
+        assert!(text.contains("Cleanup opportunities"), "{text}");
+        assert!(text.contains("Not scanned"), "{text}");
         assert!(
-            text.contains("READY TO CHECK"),
-            "missing home state: {text}"
-        );
-        assert!(
-            text.contains("Check my disk"),
+            text.contains("Scan my computer"),
             "missing primary action: {text}"
         );
         assert!(text.contains("Your disk:"), "missing disk usage: {text}");
-        assert!(text.contains("Nothing changes"), "{text}");
+        assert!(text.contains("Available:"), "{text}");
     }
 
     #[test]
@@ -4461,7 +7260,7 @@ mod tests {
     fn narrow_terminal_still_renders() {
         let text = draw(&idle_app(), 40, 12);
         assert!(text.contains("CLEANFORGE"), "{text}");
-        assert!(text.contains("Check my disk"), "{text}");
+        assert!(text.contains("Scan my computer"), "{text}");
     }
 
     #[test]
@@ -4500,36 +7299,40 @@ mod tests {
     }
 
     #[test]
-    fn home_after_scan_shows_the_shared_summary() {
+    fn overview_shows_cleanup_opportunities_and_results_follow() {
         let mut app = home_with_discovery();
         assert_eq!(app.view(), crate::tui::app::View::Overview);
         let text = draw(&app, 100, 30);
-        assert!(
-            text.contains("Safe to move: 4.1 kB (estimate). Moved items stay in the holding area."),
-            "{text}"
-        );
-        assert!(text.contains("Left alone"), "{text}");
-        assert!(text.contains("Node.js builds"), "{text}");
-        assert!(
-            text.contains("[ ENTER ] Move safe items to the holding area"),
-            "{text}"
-        );
+        assert!(text.contains("Cleanup opportunities"), "{text}");
+        assert!(text.contains("npm / Node.js"), "{text}");
+        assert!(text.contains("Safe to clean · 4.0 KiB"), "{text}");
+        assert!(text.contains("Review & clean"), "{text}");
         assert!(!text.contains("/home/dev"), "paths must stay out: {text}");
 
         app.on_key(key(crossterm::event::KeyCode::Enter));
         assert_eq!(app.view(), crate::tui::app::View::Summary);
+        let results = draw(&app, 100, 30);
+        assert!(results.contains("CLEANUP SUMMARY"), "{results}");
+        assert!(results.contains("Potential space recovery"), "{results}");
+        assert!(results.contains("READY TO REVIEW"), "{results}");
+        assert!(results.contains("npm / Node.js"), "{results}");
+        assert!(results.contains("Review safe items"), "{results}");
     }
 
     #[test]
-    fn summary_excludes_left_alone_bytes_from_the_move_total() {
-        let app = home_with_discovery();
+    fn results_exclude_attention_bytes_from_the_safe_total() {
+        let mut app = home_with_discovery();
+        app.on_key(key(crossterm::event::KeyCode::Enter));
         let text = draw(&app, 100, 30);
-        assert!(text.contains("Safe to move: 4.1 kB"), "{text}");
-        assert!(text.contains("4.1 kB"), "{text}");
-        assert!(text.contains("Left alone"), "{text}");
+        assert!(
+            text.contains("Potential space recovery (estimate)"),
+            "{text}"
+        );
+        assert!(text.contains("4.0 KiB"), "{text}");
+        assert!(text.contains("READY TO REVIEW"), "{text}");
+        assert!(text.contains("CANNOT CLEAN YET"), "{text}");
         assert!(!text.contains("needs your decision"), "{text}");
         assert!(!text.contains("kept safe"), "{text}");
-        assert!(text.contains("[ ENTER ] Move safe items"), "{text}");
     }
 
     #[test]
@@ -4559,9 +7362,15 @@ mod tests {
         app.discovery_mut().start();
         app.poll();
         let text = draw(&app, 100, 30);
-        assert!(text.contains("Nothing safe to move right now."), "{text}");
-        assert!(text.contains("Left alone"), "{text}");
-        assert!(text.contains("Check again"), "{text}");
+        assert!(text.contains("needs safety check"), "{text}");
+        assert!(text.contains("Review & clean"), "{text}");
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        let results = draw(&app, 100, 30);
+        assert!(results.contains("No safe cleanup found."), "{results}");
+        assert!(results.contains("CANNOT CLEAN YET"), "{results}");
+        // Needs-review items are now reachable from here (Enter -> x),
+        // so the primary action is review, not a bare rescan.
+        assert!(results.contains("Review needs-review items"), "{results}");
     }
 
     #[test]
@@ -4569,6 +7378,8 @@ mod tests {
         let mut app = home_with_discovery();
         app.on_key(key(crossterm::event::KeyCode::Enter));
         assert_eq!(app.view(), crate::tui::app::View::Summary);
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        assert_eq!(app.view(), crate::tui::app::View::Review);
         app.on_key(key(crossterm::event::KeyCode::Enter));
         for _ in 0..100 {
             app.poll();
@@ -4580,17 +7391,157 @@ mod tests {
         assert!(app.plan().is_confirming(), "confirmation did not appear");
     }
 
+    /// The reported workstation shape: 2 Temporary + 8 npm/Node
+    /// candidates, all needs-review, approved with x.
+    fn large_review_report() -> DiscoveryReport {
+        let mut candidates = Vec::new();
+        for index in 0..2_u64 {
+            candidates.push(grouped_candidate(
+                &format!("/home/dev/tmp/giant{index}"),
+                CandidateCategory::Cache,
+                CandidateSource::UserCache,
+                3_800_000_000,
+                CleanupEligibility::ReviewRequired,
+            ));
+        }
+        for index in 0..8_u64 {
+            candidates.push(grouped_candidate(
+                &format!("/home/dev/project{index}/node_modules"),
+                CandidateCategory::NodeModules,
+                CandidateSource::NodeArtifacts,
+                325_000_000,
+                CleanupEligibility::ReviewRequired,
+            ));
+        }
+        candidates.push(grouped_candidate(
+            "/home/dev/keep",
+            CandidateCategory::ClaudeCodeData,
+            CandidateSource::ClaudeCode,
+            1_000,
+            CleanupEligibility::Protected,
+        ));
+        DiscoveryReport {
+            root: std::path::PathBuf::from("/home/dev"),
+            candidates,
+            warnings: Vec::new(),
+            summary: DiscoverySummary::default(),
+            stats: DiscoveryStats::default(),
+            started_unix_ms: 0,
+            finished_unix_ms: 1,
+            duration_ms: 1,
+            cancelled: false,
+        }
+    }
+
+    fn app_with_report(report: DiscoveryReport) -> App {
+        let state = DiscoveryState::new(
+            Box::new(Arc::new(ImmediateDiscovery { report })),
+            Ok(DiscoveryRequest::default()),
+        );
+        let cleanup: Arc<dyn CleanupService> = Arc::new(ImmediateCleanup);
+        let mut app = App::new(
+            Box::new(Arc::new(ImmediateService {
+                report: ScanReport {
+                    summary: summary(),
+                    volumes: vec![volume()],
+                },
+            })),
+            vec![volume()],
+            Ok(ScanRequest::new(std::env::temp_dir())),
+        )
+        .with_discovery(state)
+        .with_cleanup(
+            PlanState::new(Arc::clone(&cleanup)),
+            QuarantineState::new(cleanup),
+        );
+        app.discovery_mut().start();
+        app.poll();
+        app
+    }
+
+    #[test]
+    fn approved_review_rows_with_large_estimates_reach_ready_to_clean() {
+        let mut app = app_with_report(large_review_report());
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        assert_eq!(app.view(), crate::tui::app::View::Summary);
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        assert_eq!(app.view(), crate::tui::app::View::Review);
+        let review = draw(&app, 100, 30);
+        assert!(review.contains("No safe items right now."), "{review}");
+
+        // Approve the Temporary row and the npm/Node row with x.
+        for row in ["Temporary files", "npm / Node.js"] {
+            let summary = app.cleanup_summary().expect("summary");
+            let rows = crate::tui::cleanup_summary::category_rows(&summary);
+            let index = rows
+                .iter()
+                .position(|candidate| candidate.name == row)
+                .expect("row");
+            app.on_key(key(crossterm::event::KeyCode::Char('j')));
+            app.approve_review_row(index);
+        }
+        assert_eq!(app.approved_review_ids().len(), 10);
+        let (bytes, items) = app.selected_totals();
+        assert_eq!(items, 10);
+        assert!(bytes > 10_000_000_000, "10.2 GiB selected: {bytes}");
+
+        // Review & Continue must reach the confirmation, not loop back.
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        for _ in 0..200 {
+            app.poll();
+            if app.plan().is_confirming() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.plan().is_confirming(), "READY TO CLEAN must appear");
+        let confirm = draw(&app, 100, 30);
+        assert!(confirm.contains("READY TO CLEAN"), "{confirm}");
+        assert!(confirm.contains("Size to clean"), "{confirm}");
+        // Nothing is cleaned before the explicit y.
+        assert!(app.plan().outcome().is_none());
+        app.on_key(key(crossterm::event::KeyCode::Char('n')));
+        assert!(!app.plan().is_confirming());
+        assert!(app.plan().outcome().is_none());
+    }
+
+    #[test]
+    fn why_screen_offers_real_actions_for_review_and_safe_rows() {
+        let mut app = table_summary_app();
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        app.on_key(key(crossterm::event::KeyCode::Char('d')));
+        assert_eq!(app.view(), crate::tui::app::View::Why);
+        // Cursor starts on OpenCode; move to Claude Code (review-only).
+        app.on_key(key(crossterm::event::KeyCode::Char('j')));
+        let why = draw(&app, 100, 30);
+        assert!(why.contains("Claude Code"), "{why}");
+        assert!(why.contains("Needs review"), "{why}");
+        assert!(why.contains('x'), "{why}");
+        // `x` approves, then Enter reaches cleanup review.
+        app.on_key(key(crossterm::event::KeyCode::Char('x')));
+        assert!(
+            !app.approved_review_ids().is_empty(),
+            "x on Why approves the row for review"
+        );
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        assert_eq!(app.view(), crate::tui::app::View::Review);
+        let review = draw(&app, 100, 30);
+        assert!(review.contains("included (x)"), "{review}");
+    }
+
     #[test]
     fn confirmation_shows_the_actual_approved_scope() {
         let mut app = home_with_discovery();
         app.plan_mut().build_and_wait(&discovery_report(), None);
         app.plan_mut().request_execution();
+        app.set_view(crate::tui::app::View::Review);
         let text = draw(&app, 100, 30);
-        assert!(text.contains("MOVE 1 ITEM(S)?"), "{text}");
-        assert!(text.contains("4.1 kB (on disk)"), "{text}");
+        assert!(text.contains("READY TO CLEAN"), "{text}");
+        assert!(text.contains("Size to clean: 4.0 KiB"), "{text}");
         assert!(text.contains("Includes: Node.js builds"), "{text}");
-        assert!(text.contains("[ Y ] Yes"), "{text}");
-        assert!(text.contains("can be put back"), "{text}");
+        assert!(text.contains("Items to clean:"), "{text}");
+        assert!(text.contains("[ Y ] Yes, clean selected"), "{text}");
+        assert!(text.contains("can be restored"), "{text}");
     }
 
     #[test]
@@ -4602,31 +7553,54 @@ mod tests {
         app.poll();
         assert_eq!(app.view(), crate::tui::app::View::Outcome);
         let text = draw(&app, 100, 30);
-        assert!(!text.contains("recovered"), "{text}");
         assert!(!text.contains("SPACE FREED"), "{text}");
+        assert!(!text.contains("Disk space recovered"), "{text}");
+        assert!(text.contains("Not reclaimed by moving"), "{text}");
+        assert!(text.contains("moved to safety"), "{text}");
         assert!(
-            text.contains("Moved 1 item(s) (4.1 kB) to the holding area."),
+            text.contains("Not reclaimed by moving") && text.contains("+488 KiB measured"),
             "{text}"
         );
-        assert!(text.contains("Disk space is not freed yet."), "{text}");
-        assert!(text.contains("Estimated cleanup size"), "{text}");
-        assert!(text.contains("not freed space"), "{text}");
-        assert!(text.contains("1 item(s) need a look"), "{text}");
-        assert!(text.contains("put items back"), "{text}");
+        assert!(text.contains("measured"), "{text}");
+        assert!(text.contains("Items removed: 1"), "{text}");
+        assert!(text.contains("Items needing attention: 0"), "{text}");
+        assert!(text.contains("4.0 KiB moved to safety"), "{text}");
+        assert!(text.contains("Storage before:"), "{text}");
+        assert!(text.contains("Storage after:"), "{text}");
+        // Primary action is now permanent freeing, and the not-yet-freed
+        // state is spelled out (P12).
+        assert!(text.contains("Left alone:"), "{text}");
+        assert!(text.contains("changed after you confirmed"), "{text}");
+        assert!(text.contains("Permanently free disk space"), "{text}");
+        assert!(
+            text.contains("not been permanently reclaimed yet"),
+            "{text}"
+        );
     }
 
     #[test]
-    fn details_open_the_technical_view_and_return() {
+    fn why_panel_is_plain_and_returns() {
         let mut app = home_with_discovery();
         app.on_key(key(crossterm::event::KeyCode::Char('d')));
-        assert_eq!(app.view(), crate::tui::app::View::Discovery);
+        assert_eq!(app.view(), crate::tui::app::View::Why);
+        let why = draw(&app, 100, 30);
+        assert!(why.contains("WHY IS THIS HERE?"), "{why}");
+        // Categories lead with OpenCode now; navigate to npm for the
+        // safe-clean explanation.
+        for _ in 0..3 {
+            app.on_key(key(crossterm::event::KeyCode::Char('j')));
+        }
+        let why = draw(&app, 100, 30);
+        assert!(why.contains("Safe to clean"), "{why}");
+        assert!(why.contains("safety storage"), "{why}");
+        assert!(!why.contains("/home/dev"), "{why}");
         app.on_key(key(crossterm::event::KeyCode::Esc));
         assert_eq!(app.view(), crate::tui::app::View::Overview);
 
         app.on_key(key(crossterm::event::KeyCode::Enter));
         assert_eq!(app.view(), crate::tui::app::View::Summary);
         app.on_key(key(crossterm::event::KeyCode::Char('d')));
-        assert_eq!(app.view(), crate::tui::app::View::Discovery);
+        assert_eq!(app.view(), crate::tui::app::View::Why);
         app.on_key(key(crossterm::event::KeyCode::Esc));
         assert_eq!(app.view(), crate::tui::app::View::Summary);
     }
@@ -4649,8 +7623,8 @@ mod tests {
     fn summary_and_result_render_at_narrow_sizes() {
         let app = home_with_discovery();
         let text = draw(&app, 40, 12);
-        assert!(text.contains("Safe to move"), "{text}");
-        assert!(text.contains("Move safe items"), "{text}");
+        assert!(text.contains("Cleanup opportunities"), "{text}");
+        assert!(text.contains("Review"), "{text}");
 
         let mut app = home_with_discovery();
         app.plan_mut().build_and_wait(&discovery_report(), None);
@@ -4658,33 +7632,44 @@ mod tests {
         app.plan_mut().approve();
         app.poll();
         let text = draw(&app, 40, 12);
-        assert!(
-            text.contains("Moved") || text.contains("holding area"),
-            "{text}"
-        );
+        assert!(text.contains("Items removed: 1"), "{text}");
     }
 
     #[test]
     fn summary_confirmation_and_result_share_the_same_scope() {
         let mut app = grouped_app();
-        let summary = draw(&app, 100, 30);
-        assert!(summary.contains("6.0 kB"), "{summary}");
-        assert!(summary.contains("npm"), "{summary}");
-        assert!(summary.contains("Python / pip"), "{summary}");
-        assert!(summary.contains("Node.js builds"), "{summary}");
-
-        let report = grouped_report();
-        let selected = crate::tui::cleanup_summary::safe_candidate_ids(&report);
-        app.plan_mut().build_and_wait(&report, Some(&selected));
-        app.plan_mut().request_execution();
+        let overview = draw(&app, 100, 30);
+        assert!(overview.contains("Safe to clean"), "{overview}");
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        let results = draw(&app, 100, 30);
+        assert!(results.contains("CLEANUP SUMMARY"), "{results}");
+        assert!(results.contains("npm / Node.js"), "{results}");
+        assert!(results.contains("Python caches"), "{results}");
+        assert!(results.contains("5.9 KiB"), "{results}");
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        assert_eq!(app.view(), crate::tui::app::View::Review);
+        let review = draw(&app, 100, 30);
+        assert!(review.contains("[✓]"), "{review}");
+        assert!(review.contains("YOUR SELECTION"), "{review}");
+        assert!(review.contains("5.9 KiB"), "{review}");
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        for _ in 0..100 {
+            app.poll();
+            if app.plan().is_confirming() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let confirmation = draw(&app, 100, 30);
-        assert!(confirmation.contains("6.0 kB"), "{confirmation}");
+        assert!(
+            confirmation.contains("Size to clean: 5.9 KiB"),
+            "{confirmation}"
+        );
         assert!(confirmation.contains("Includes:"), "{confirmation}");
-
         app.plan_mut().approve();
         app.poll();
         let result = draw(&app, 100, 30);
-        assert!(result.contains("Moved 3 item(s) (6.0 kB)"), "{result}");
+        assert!(result.contains("Items removed: 3"), "{result}");
     }
 
     #[test]
@@ -4704,9 +7689,7 @@ mod tests {
             "recovery_required",
             "sqlite",
             "database",
-            "scan",
             "discovery",
-            "recovered",
         ];
         let mut summary_app = home_with_discovery();
         summary_app.on_key(key(crossterm::event::KeyCode::Enter));
@@ -4717,7 +7700,7 @@ mod tests {
             .plan_mut()
             .build_and_wait(&report, Some(&selected));
         confirmation.plan_mut().request_execution();
-        confirmation.on_key(key(crossterm::event::KeyCode::Enter));
+        confirmation.set_view(crate::tui::app::View::Review);
         let mut result = home_with_discovery();
         result.plan_mut().build_and_wait(&discovery_report(), None);
         result.plan_mut().request_execution();
@@ -4760,24 +7743,19 @@ mod tests {
                         "{word:?} leaked at {width}x{height}: {text}"
                     );
                 }
-                for unit in ["kib", "mib", "gib"] {
-                    assert!(
-                        !text.contains(unit),
-                        "{unit:?} leaked at {width}x{height}: {text}"
-                    );
-                }
+                // Binary size units (KiB/MiB/GiB) are intended
+                // user-facing vocabulary since P8.4 unified formatting.
             }
         }
     }
 
     #[test]
-    fn segmented_disk_bar_and_legend_render_after_a_check() {
+    fn disk_bar_and_opportunities_render_after_a_check() {
         let app = home_with_discovery();
         let text = draw(&app, 100, 30);
-        assert!(text.contains("Safe to move"), "{text}");
-        assert!(text.contains("Left alone"), "{text}");
-        assert!(text.contains("Everything else"), "{text}");
-        assert!(text.contains("Free"), "{text}");
+        assert!(text.contains("Available:"), "{text}");
+        assert!(text.contains("Cleanup opportunities"), "{text}");
+        assert!(text.contains("Safe to clean · 4.0 KiB"), "{text}");
         assert!(text.contains('█'), "{text}");
         assert!(text.contains('░'), "{text}");
         for glyph in ['▓', '▒', '▌'] {
@@ -4785,49 +7763,578 @@ mod tests {
         }
 
         let narrow = draw(&app, 40, 12);
-        assert!(narrow.contains("Safe to move"), "{narrow}");
+        assert!(narrow.contains("Cleanup opportunities"), "{narrow}");
         assert!(!narrow.contains('▓'), "{narrow}");
     }
 
     #[test]
-    fn result_uses_two_stage_bars_and_never_greens_moved_data() {
-        let mut app = home_with_discovery();
-        app.plan_mut().build_and_wait(&discovery_report(), None);
-        app.plan_mut().request_execution();
-        app.plan_mut().approve();
-        app.poll();
+    fn recovery_uses_measured_delta_and_keeps_held_size_distinct() {
+        let app = outcome_app();
         let text = draw(&app, 100, 30);
-        assert!(text.contains("YOUR DISK BEFORE"), "{text}");
-        assert!(text.contains("YOUR DISK AFTER"), "{text}");
-        assert!(text.contains("MOVED"), "{text}");
-        assert!(text.contains("FREED"), "{text}");
-        assert!(text.contains("not freed yet"), "{text}");
-        assert!(text.contains("still on disk"), "{text}");
-        assert!(!text.contains("recovered"), "{text}");
+        assert!(text.contains("CLEANUP COMPLETE"), "{text}");
+        assert!(text.contains("moved to safety"), "{text}");
+        assert!(
+            text.contains("Not reclaimed by moving") && text.contains("+488 KiB measured"),
+            "{text}"
+        );
+        assert!(text.contains("488 KiB"), "{text}");
+        assert!(text.contains("measured"), "{text}");
+        assert!(text.contains("4.0 KiB moved to safety"), "{text}");
+        assert!(!text.contains("SPACE FREED"), "{text}");
 
         let narrow = draw(&app, 40, 12);
-        assert!(narrow.contains("MOVED"), "{narrow}");
-        assert!(narrow.contains("FREED"), "{narrow}");
+        assert!(narrow.contains("Items removed: 1"), "{narrow}");
     }
 
     #[test]
-    fn held_items_are_visible_and_put_back_confirms() {
+    fn held_items_are_visible_and_selectable_for_purge_or_restore() {
         let mut app = cleanup_app();
         let home = draw(&app, 100, 30);
-        assert!(home.contains("holding area"), "{home}");
-        assert!(home.contains("Press r to put them back"), "{home}");
+        assert!(
+            home.contains("safety storage") || home.contains("holding area"),
+            "{home}"
+        );
+        assert!(home.contains("Press r to restore"), "{home}");
         app.on_key(key(crossterm::event::KeyCode::Char('r')));
         assert_eq!(app.view(), crate::tui::app::View::Holding);
         let holding = draw(&app, 100, 30);
         assert!(holding.contains("HOLDING AREA"), "{holding}");
-        assert!(holding.contains("Held item 1"), "{holding}");
-        assert!(holding.contains("Put back"), "{holding}");
-        app.on_key(key(crossterm::event::KeyCode::Char('r')));
+        assert!(holding.contains("npm"), "{holding}");
+        assert!(holding.contains("Restore"), "{holding}");
+        assert!(holding.contains("Permanently remove"), "{holding}");
+        app.on_key(key(crossterm::event::KeyCode::Char(' ')));
+        assert_eq!(app.quarantine().selected_ids().len(), 1);
+        let selected = draw(&app, 100, 30);
+        assert!(selected.contains("[x]"), "{selected}");
+        app.on_key(key(crossterm::event::KeyCode::Char('p')));
         let confirm = draw(&app, 100, 30);
-        assert!(confirm.contains("Put this item back?"), "{confirm}");
-        assert!(confirm.contains("[ Y ] Yes"), "{confirm}");
+        assert!(
+            confirm.contains("Permanently remove 1 selected item(s)?"),
+            "{confirm}"
+        );
+        assert!(confirm.contains("cannot be undone"), "{confirm}");
+        app.on_key(key(crossterm::event::KeyCode::Char('n')));
+        assert!(!app.quarantine().is_confirming_purge());
+        app.on_key(key(crossterm::event::KeyCode::Char('r')));
+        let restore = draw(&app, 100, 30);
+        assert!(restore.contains("Put this item back?"), "{restore}");
         app.on_key(key(crossterm::event::KeyCode::Char('n')));
         assert!(!app.quarantine().is_confirming_restore());
+    }
+
+    #[test]
+    fn outcome_enter_opens_holding_preselected_and_purge_frees_space() {
+        let mut app = outcome_app();
+        assert_eq!(app.view(), crate::tui::app::View::Outcome);
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        assert_eq!(app.view(), crate::tui::app::View::Holding);
+        assert_eq!(
+            app.quarantine().selected_ids().len(),
+            1,
+            "this cleanup's held item is preselected"
+        );
+        app.on_key(key(crossterm::event::KeyCode::Char('p')));
+        assert!(app.quarantine().is_confirming_purge());
+        let confirm = draw(&app, 100, 30);
+        assert!(confirm.contains("npm"), "{confirm}");
+        assert!(confirm.contains("permanently deleted"), "{confirm}");
+        app.on_key(key(crossterm::event::KeyCode::Char('y')));
+        for _ in 0..100 {
+            app.poll();
+            if app.quarantine().last_purge().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let outcome = app.quarantine().last_purge().expect("purge outcome");
+        assert_eq!(outcome.removed.len(), 1);
+        assert_eq!(outcome.free_delta(), Some(2048));
+        let holding = draw(&app, 100, 30);
+        assert!(
+            holding.contains("Permanently removed 1 item(s)"),
+            "{holding}"
+        );
+        assert!(holding.contains("Storage reclaimed: 2.0 KiB"), "{holding}");
+    }
+
+    #[test]
+    fn review_enter_with_empty_plan_shows_explanation_and_keeps_selection() {
+        // P13 regression: the user's exact sequence — approve a
+        // needs-review item with x, press Review & Continue, the
+        // planner accepts nothing, and the app must NOT silently
+        // return to the same Review screen.
+        let mut app = grouped_app_with(Arc::new(EmptyPlanCleanup));
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        assert_eq!(app.view(), crate::tui::app::View::Review);
+        // Approve the needs-review node_modules in the npm/Node row.
+        let summary = app.cleanup_summary().expect("summary");
+        let rows = crate::tui::cleanup_summary::category_rows(&summary);
+        let row_index = rows
+            .iter()
+            .position(|row| row.name == "npm / Node.js")
+            .expect("npm/node row");
+        app.approve_review_row(row_index);
+        assert!(!app.approved_review_ids().is_empty(), "x approval recorded");
+        let totals_before = app.selected_totals();
+        assert!(totals_before.0 > 0);
+
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        for _ in 0..200 {
+            app.poll();
+            if app.plan_failure().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.view(),
+            crate::tui::app::View::Outcome,
+            "empty plan must leave Review for the explanation screen"
+        );
+        let failure = app.plan_failure().expect("plan failure recorded");
+        assert_eq!(failure.selected_bytes, totals_before.0);
+        assert_eq!(failure.excluded_bytes, 6_500_000_000);
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("NOTHING COULD BE CLEANED"), "{text}");
+        assert!(text.contains("Planner accepted: 0 B"), "{text}");
+        assert!(text.contains("changed since the scan"), "{text}");
+        assert!(text.contains("another filesystem"), "{text}");
+        // Per-candidate evidence is shown; `d` reveals the technical paths.
+        assert!(text.contains("Temporary files"), "{text}");
+        app.on_key(key(crossterm::event::KeyCode::Char('d')));
+        assert!(app.plan_failure_paths());
+        let technical = draw(&app, 100, 30);
+        assert!(technical.contains("/home/dev/.cache"), "{technical}");
+        app.on_key(key(crossterm::event::KeyCode::Char('d')));
+        assert!(!app.plan_failure_paths());
+
+        // Back to Review: selection and approvals preserved.
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        assert_eq!(app.view(), crate::tui::app::View::Review);
+        assert!(app.plan_failure().is_none());
+        assert_eq!(app.selected_totals(), totals_before);
+        assert!(!app.approved_review_ids().is_empty());
+    }
+
+    #[test]
+    fn review_enter_with_planning_error_shows_the_error() {
+        let mut app = grouped_app_with(Arc::new(RecoveryOnlyCleanup));
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        assert_eq!(app.view(), crate::tui::app::View::Review);
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        for _ in 0..200 {
+            app.poll();
+            if app.plan_failure().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.view(), crate::tui::app::View::Outcome);
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("NOTHING COULD BE CLEANED"), "{text}");
+        assert!(text.contains("not available"), "{text}");
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sqlite"))]
+    struct BlockedOpenCodeService;
+
+    #[cfg(all(target_os = "linux", feature = "sqlite"))]
+    impl crate::tui::opencode::OpenCodeService for BlockedOpenCodeService {
+        fn analyze(&self) -> Result<crate::sqlite::ProjectAnalysis, String> {
+            Ok(crate::sqlite::ProjectAnalysis {
+                database_path: "/home/dev/.local/share/opencode/opencode.db".to_owned(),
+                wal_bytes: 17_000_000,
+                shm_bytes: 65_536,
+                freelist_bytes: 13_000_000,
+                sessions_total: 283,
+                access: crate::sqlite::AccessReport {
+                    active: true,
+                    opencode_running: true,
+                    processes: vec![crate::sqlite::ProcessInfo {
+                        pid: 4242,
+                        name: "opencode.exe".to_owned(),
+                        start_time: 99,
+                        exe: Some("/usr/bin/opencode.exe".to_owned()),
+                        holds_database: true,
+                        is_opencode: true,
+                    }],
+                    reasons: vec!["process 4242 has an open handle".to_owned()],
+                    ..crate::sqlite::AccessReport::default()
+                },
+                database_bytes: 8_600_000_000,
+                sessions: 0,
+                projects: Vec::new(),
+            })
+        }
+        fn cleanup(
+            &self,
+            _request: crate::sqlite::CleanupRequest,
+        ) -> Result<crate::sqlite::CleanupOutcome, String> {
+            Err("not reached".to_owned())
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sqlite"))]
+    #[test]
+    fn opencode_blocked_screen_offers_close_and_force_stop() {
+        let state = crate::tui::opencode::OpenCodeState::new(
+            Arc::new(BlockedOpenCodeService) as Arc<dyn crate::tui::opencode::OpenCodeService>,
+            std::path::PathBuf::from("/tmp/b"),
+        );
+        let mut app = idle_app().with_opencode(state);
+        app.on_key(key(crossterm::event::KeyCode::Char('o')));
+        for _ in 0..200 {
+            app.poll();
+            if matches!(
+                app.opencode().phase(),
+                crate::tui::opencode::Phase::Blocked(_)
+            ) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.view(), crate::tui::app::View::OpenCode);
+        let blocked = draw(&app, 100, 30);
+        assert!(blocked.contains("using this database"), "{blocked}");
+        assert!(blocked.contains("holding the database open"), "{blocked}");
+        assert!(blocked.contains("Close OpenCode safely"), "{blocked}");
+        assert!(blocked.contains("force stop"), "{blocked}");
+
+        app.on_key(key(crossterm::event::KeyCode::Char('c')));
+        let confirm = draw(&app, 100, 30);
+        assert!(confirm.contains("Close OpenCode safely?"), "{confirm}");
+        app.on_key(key(crossterm::event::KeyCode::Char('f')));
+        let force = draw(&app, 100, 30);
+        assert!(force.contains("Force stop OpenCode?"), "{force}");
+        assert!(force.contains("uncommitted work could"), "{force}");
+        app.on_key(key(crossterm::event::KeyCode::Char('n')));
+        assert_eq!(app.opencode().shutdown_confirm(), None);
+        let narrow = draw(&app, 40, 12);
+        assert!(narrow.contains("using this database"), "{narrow}");
+    }
+
+    #[test]
+    fn wide_terminal_uses_available_width() {
+        let mut app = home_with_discovery();
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        assert_eq!(app.view(), crate::tui::app::View::Review);
+        let wide = draw_lines(&app, 200, 40);
+        let edge = wide
+            .iter()
+            .find(|line| line.contains('┘'))
+            .expect("selection box edge");
+        let edge_x = edge.find('┘').expect("box corner");
+        assert!(
+            edge_x > 100,
+            "selection box should widen past 100 cols at 200: {edge_x} cwd"
+        );
+        // Overview content column also expands well beyond the old 90 cap.
+        let overview = draw(&home_with_discovery(), 200, 40);
+        let longest = overview
+            .lines()
+            .map(|line| line.trim_end().chars().count())
+            .max()
+            .unwrap_or(0);
+        assert!(longest > 120, "content should use wide terminal: {longest}");
+    }
+
+    #[test]
+    fn zero_move_outcome_is_explicit_and_preserves_selection() {
+        let mut app = zero_move_app();
+        assert_eq!(app.view(), crate::tui::app::View::Outcome);
+        assert!(app.nothing_was_moved());
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("NOTHING WAS MOVED"), "{text}");
+        assert!(text.contains("no bytes"), "{text}");
+        assert!(text.contains("changed after you confirmed"), "{text}");
+        assert!(text.contains("Back to review"), "{text}");
+        assert!(!text.contains("0 B moved to safety"), "{text}");
+        app.on_key(key(crossterm::event::KeyCode::Char('d')));
+        assert!(app.outcome_details());
+        let details = draw(&app, 100, 30);
+        assert!(details.contains("EXECUTION DETAILS"), "{details}");
+        assert!(details.contains("fingerprint_changed"), "{details}");
+        // Enter returns to Review with the selection preserved.
+        let before = app.selected_totals();
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        assert_eq!(app.view(), crate::tui::app::View::Review);
+        assert_eq!(app.selected_totals(), before);
+    }
+
+    #[test]
+    fn holding_space_toggles_highlighted_item_end_to_end() {
+        let mut app = mixed_holding_app();
+        assert_eq!(app.view(), crate::tui::app::View::Holding);
+        assert_eq!(
+            app.quarantine().operations().len(),
+            3,
+            "manifest has a closed record"
+        );
+        let initial = draw(&app, 100, 30);
+        assert!(initial.contains("2 item(s)"), "{initial}");
+        assert!(initial.contains("Selected: 0 item(s) · 0 B"), "{initial}");
+
+        // Space selects the first *held* item (op-a), not the failed record.
+        app.on_key(key(crossterm::event::KeyCode::Char(' ')));
+        assert_eq!(
+            app.quarantine()
+                .selected_ids()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["op-a".to_owned()]
+        );
+        let selected = draw(&app, 100, 30);
+        assert!(selected.contains("[x]"), "{selected}");
+        assert!(
+            selected.contains("Selected: 1 item(s) · 100 B"),
+            "{selected}"
+        );
+
+        // Space again deselects it.
+        app.on_key(key(crossterm::event::KeyCode::Char(' ')));
+        assert!(app.quarantine().selected_ids().is_empty());
+        let cleared = draw(&app, 100, 30);
+        assert!(cleared.contains("Selected: 0 item(s) · 0 B"), "{cleared}");
+
+        // Navigate and select both items individually.
+        app.on_key(key(crossterm::event::KeyCode::Char(' ')));
+        app.on_key(key(crossterm::event::KeyCode::Char('j')));
+        app.on_key(key(crossterm::event::KeyCode::Char(' ')));
+        let both = draw(&app, 100, 30);
+        assert!(both.contains("Selected: 2 item(s) · 300 B"), "{both}");
+
+        // A selects all held; N clears all held.
+        app.on_key(key(crossterm::event::KeyCode::Char('n')));
+        assert!(app.quarantine().selected_ids().is_empty());
+        app.on_key(key(crossterm::event::KeyCode::Char('a')));
+        assert_eq!(app.quarantine().selected_ids().len(), 2);
+        assert!(!app.quarantine().selected_ids().contains("op-failed"));
+        app.on_key(key(crossterm::event::KeyCode::Char('n')));
+        assert!(app.quarantine().selected_ids().is_empty());
+
+        // R restores the highlighted held item only (op-b, highlighted).
+        app.on_key(key(crossterm::event::KeyCode::Char('r')));
+        assert!(app.quarantine().is_confirming_restore());
+        let confirm = draw(&app, 100, 30);
+        assert!(confirm.contains("Put this item back?"), "{confirm}");
+        app.on_key(key(crossterm::event::KeyCode::Char('y')));
+        for _ in 0..100 {
+            app.poll();
+            if app.quarantine().last_restore().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // P acts only on selected items: select op-a, then P.
+        app.on_key(key(crossterm::event::KeyCode::Char('n')));
+        app.on_key(key(crossterm::event::KeyCode::Char('k')));
+        app.on_key(key(crossterm::event::KeyCode::Char(' ')));
+        app.on_key(key(crossterm::event::KeyCode::Char('p')));
+        assert!(app.quarantine().is_confirming_purge());
+        let purge_confirm = draw(&app, 100, 30);
+        assert!(
+            purge_confirm.contains("Permanently remove 1 selected item(s)?"),
+            "{purge_confirm}"
+        );
+        app.on_key(key(crossterm::event::KeyCode::Char('y')));
+        for _ in 0..100 {
+            app.poll();
+            if app.quarantine().last_purge().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.quarantine().last_purge().is_some());
+    }
+
+    #[test]
+    fn purge_confirm_dispatches_purge_not_restore_and_removes_only_selected() {
+        let service = Arc::new(StatefulHolding::new(
+            &[("op-a", 100), ("op-b", 200), ("op-c", 300)],
+            &[("op-failed", 10)],
+        ));
+        let mut app = stateful_holding_app(service.clone(), &[]);
+        // Select op-b and op-c (highlight starts on op-a).
+        app.on_key(key(crossterm::event::KeyCode::Char('j')));
+        app.on_key(key(crossterm::event::KeyCode::Char(' ')));
+        app.on_key(key(crossterm::event::KeyCode::Char('j')));
+        app.on_key(key(crossterm::event::KeyCode::Char(' ')));
+        assert_eq!(app.quarantine().selected_ids().len(), 2);
+        app.on_key(key(crossterm::event::KeyCode::Char('p')));
+        assert!(app.quarantine().is_confirming_purge());
+        assert!(!app.quarantine().is_confirming_restore());
+        let confirm = draw(&app, 100, 30);
+        assert!(
+            confirm.contains("Permanently remove 2 selected item(s)?"),
+            "{confirm}"
+        );
+        assert!(
+            confirm.contains("Batch permanent removal — exact batch of 2 operations"),
+            "{confirm}"
+        );
+        assert!(confirm.contains("Approval snapshot:"), "{confirm}");
+        assert!(
+            confirm.contains("op-b") && confirm.contains("op-c"),
+            "{confirm}"
+        );
+        assert!(confirm.contains("original: /home/dev/op-b"), "{confirm}");
+        assert!(
+            confirm.contains("holding: /data/quarantine/payloads/op-b/item"),
+            "{confirm}"
+        );
+        assert!(confirm.contains("Logical apparent: 500 B"), "{confirm}");
+        app.on_key(key(crossterm::event::KeyCode::Char('y')));
+        for _ in 0..100 {
+            app.poll();
+            if app.quarantine().last_purge().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let outcome = app.quarantine().last_purge().expect("purge outcome");
+        assert_eq!(outcome.removed.len(), 2);
+        assert_eq!(outcome.removed_bytes, 500);
+        assert_eq!(outcome.failures.len(), 0);
+        assert!(service.restore_calls.lock().expect("lock").is_empty());
+        assert_eq!(
+            *service.purge_calls.lock().expect("lock"),
+            vec![vec!["op-b".to_owned(), "op-c".to_owned()]]
+        );
+        // Holding now lists only the failed record + unselected op-a,
+        // i.e. op-a is the only held (selectable) item.
+        assert_eq!(app.quarantine().held_operations().len(), 1);
+        assert_eq!(
+            app.quarantine()
+                .held_operations()
+                .iter()
+                .map(|op| op.operation_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["op-a"]
+        );
+        assert!(app.quarantine().selected_ids().is_empty());
+        let after = draw(&app, 100, 30);
+        assert!(after.contains("1 item(s)"), "{after}");
+        assert!(after.contains("Permanently removed 2 item(s)"), "{after}");
+    }
+
+    #[test]
+    fn purge_partial_success_removes_succeeded_and_keeps_failed_selected() {
+        let service = Arc::new(StatefulHolding::new(&[("op-a", 100), ("op-b", 200)], &[]));
+        let mut app = stateful_holding_app(service.clone(), &["op-b"]);
+        app.on_key(key(crossterm::event::KeyCode::Char('a')));
+        app.on_key(key(crossterm::event::KeyCode::Char('p')));
+        app.on_key(key(crossterm::event::KeyCode::Char('y')));
+        for _ in 0..100 {
+            app.poll();
+            if app.quarantine().last_purge().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let outcome = app.quarantine().last_purge().expect("outcome");
+        assert_eq!(outcome.removed, vec!["op-a".to_owned()]);
+        assert_eq!(outcome.failures.len(), 1);
+        assert_eq!(app.quarantine().held_operations().len(), 1);
+        assert_eq!(
+            app.quarantine()
+                .selected_operation()
+                .map(|op| op.operation_id.as_str()),
+            Some("op-b")
+        );
+        assert!(app.quarantine().selected_ids().contains("op-b"));
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("Permanently removed 1 item(s)"), "{text}");
+        assert!(
+            text.contains("1 selected item(s) could not be removed"),
+            "{text}"
+        );
+        assert!(text.contains("not the one that was moved"), "{text}");
+    }
+
+    #[test]
+    fn purge_zero_success_shows_nothing_removed_and_keeps_selection() {
+        let service = Arc::new(StatefulHolding::new(&[("op-a", 100), ("op-b", 200)], &[]));
+        let mut app = stateful_holding_app(service.clone(), &["op-a", "op-b"]);
+        app.on_key(key(crossterm::event::KeyCode::Char('a')));
+        app.on_key(key(crossterm::event::KeyCode::Char('p')));
+        app.on_key(key(crossterm::event::KeyCode::Char('y')));
+        for _ in 0..100 {
+            app.poll();
+            if app.quarantine().last_purge().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.quarantine().held_operations().len(), 2);
+        assert_eq!(
+            app.quarantine().selected_ids().len(),
+            2,
+            "selection preserved"
+        );
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("NOTHING WAS PERMANENTLY REMOVED"), "{text}");
+        assert!(text.contains("not the one that was moved"), "{text}");
+        assert!(text.contains("Selected: 2 item(s) · 300 B"), "{text}");
+        assert!(text.contains("No disk space was reclaimed"), "{text}");
+        // Error wording must be purge-specific, never restore wording.
+        assert!(!text.contains("could not be put back"), "{text}");
+    }
+
+    #[test]
+    fn purge_reconciled_items_are_reported_not_silent() {
+        let service = Arc::new(StatefulHolding::new(&[("op-a", 1024)], &[]));
+        *service.reconcile_ids.lock().expect("lock") = vec!["op-a".to_owned()];
+        let mut app = stateful_holding_app(service.clone(), &[]);
+        app.on_key(key(crossterm::event::KeyCode::Char('a')));
+        app.on_key(key(crossterm::event::KeyCode::Char('p')));
+        app.on_key(key(crossterm::event::KeyCode::Char('y')));
+        for _ in 0..100 {
+            app.poll();
+            if app.quarantine().last_purge().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let outcome = app.quarantine().last_purge().expect("outcome");
+        assert_eq!(outcome.removed, vec!["op-a".to_owned()]);
+        assert_eq!(outcome.reconciled.len(), 1);
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("had changed while held"), "{text}");
+        assert!(text.contains("verified"), "{text}");
+    }
+
+    #[test]
+    fn purge_outcome_reports_active_writers_and_uncertainty() {
+        let service = Arc::new(StatefulHolding::new(&[("op-a", 1024)], &[]));
+        *service.writers.lock().expect("lock") = vec![4242];
+        let service = {
+            let mut cloned = StatefulHolding::new(&[("op-a", 1024)], &[]);
+            *cloned.writers.lock().expect("lock") = vec![4242];
+            cloned.writer_detection_incomplete = true;
+            Arc::new(cloned)
+        };
+        let mut app = stateful_holding_app(service.clone(), &[]);
+        app.on_key(key(crossterm::event::KeyCode::Char('a')));
+        app.on_key(key(crossterm::event::KeyCode::Char('p')));
+        app.on_key(key(crossterm::event::KeyCode::Char('y')));
+        for _ in 0..100 {
+            app.poll();
+            if app.quarantine().last_purge().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let text = draw(&app, 100, 30);
+        assert!(
+            text.contains("still had files open here (process 4242)"),
+            "{text}"
+        );
+        assert!(text.contains("could not be inspected"), "{text}");
+        assert!(text.contains("Permanently removed 1 item(s)"), "{text}");
     }
 
     #[test]
@@ -4858,10 +8365,12 @@ mod tests {
         );
         empty.discovery_mut().start();
         empty.poll();
+        let overview = draw(&empty, 100, 30);
+        assert!(overview.contains("needs safety check"), "{overview}");
+        empty.on_key(key(crossterm::event::KeyCode::Enter));
         let text = draw(&empty, 100, 30);
-        assert!(text.contains("Nothing safe to move right now."), "{text}");
-        assert!(text.contains("Left alone"), "{text}");
-        assert!(text.contains("Free"), "{text}");
+        assert!(text.contains("No safe cleanup found."), "{text}");
+        assert!(text.contains("CANNOT CLEAN YET"), "{text}");
         assert!(!text.contains("/home/dev"), "{text}");
     }
 
@@ -4882,12 +8391,10 @@ mod tests {
     #[test]
     fn first_run_shows_the_safe_next_action_and_workflow() {
         let text = draw(&idle_app(), 110, 32);
-        assert!(text.contains("READY TO CHECK"), "{text}");
-        assert!(text.contains("[ ENTER ] Check my disk"), "{text}");
-        assert!(
-            text.contains("Nothing changes until you review and approve."),
-            "{text}"
-        );
+        assert!(text.contains("Free up space. Stay in control."), "{text}");
+        assert!(text.contains("[ ENTER ] Scan my computer"), "{text}");
+        assert!(text.contains("Cleanup opportunities"), "{text}");
+        assert!(text.contains("Not scanned"), "{text}");
         assert!(text.contains("d details"), "{text}");
         assert!(text.contains("Your disk:"), "{text}");
     }
@@ -4895,9 +8402,9 @@ mod tests {
     #[test]
     fn scanning_state_is_clearly_labelled() {
         let text = draw(&scanning_app(), 110, 32);
-        assert!(text.contains("CHECKING YOUR DISK"), "{text}");
+        assert!(text.contains("SCANNING YOUR DISK"), "{text}");
         assert!(text.contains("This only looks"), "{text}");
-        assert!(text.contains("Checking…"), "{text}");
+        assert!(text.contains("Scanning…"), "{text}");
     }
 
     #[test]
@@ -4920,7 +8427,7 @@ mod tests {
         );
         failed.start_scan();
         let text = draw(&failed, 110, 32);
-        assert!(text.contains("CHECK COULD NOT FINISH"), "{text}");
+        assert!(text.contains("SCAN COULD NOT FINISH"), "{text}");
         assert!(text.contains("The check could not finish."), "{text}");
     }
 
@@ -5146,289 +8653,81 @@ mod tests {
             .collect()
     }
 
-    fn chars_at(line: &str, start: usize, len: usize) -> String {
-        line.chars().skip(start).take(len).collect()
-    }
+    #[test]
+    fn guided_states_render_at_the_full_size_matrix() {
+        for (width, height) in [(120_u16, 40_u16), (100, 30), (80, 24), (40, 12)] {
+            let before = draw(&idle_app(), width, height);
+            assert!(before.contains("Cleanup opportunities"), "{width}x{height}");
+            assert!(before.contains("Scan my computer"), "{width}x{height}");
 
-    fn rendered_lines(lines: &[ratatui::text::Line<'_>]) -> Vec<String> {
-        lines
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.to_string())
-                    .collect()
-            })
-            .collect()
+            let checking = draw(&pending_app(), width, height);
+            assert!(checking.contains("SCANNING YOUR DISK"), "{width}x{height}");
+            assert!(checking.contains("Scanning…"), "{width}x{height}");
+
+            let overview = draw(&home_with_discovery(), width, height);
+            assert!(overview.contains("Safe to clean"), "{width}x{height}");
+            assert!(overview.contains("Review"), "{width}x{height}");
+
+            let mut results_app = home_with_discovery();
+            results_app.on_key(key(crossterm::event::KeyCode::Enter));
+            let results = draw(&results_app, width, height);
+            assert!(results.contains("CLEANUP SUMMARY"), "{width}x{height}");
+            assert!(results.contains("space recovery"), "{width}x{height}");
+
+            let mut review_app = home_with_discovery();
+            review_app.on_key(key(crossterm::event::KeyCode::Enter));
+            review_app.on_key(key(crossterm::event::KeyCode::Enter));
+            let review = draw(&review_app, width, height);
+            assert!(
+                review.contains("REVIEW WHAT WILL BE CLEANED"),
+                "{width}x{height}"
+            );
+            assert!(review.contains("YOUR SELECTION"), "{width}x{height}");
+
+            let nothing = draw(&zero_app(), width, height);
+            assert!(
+                nothing.contains("needs safety check") || nothing.contains("Checking"),
+                "{width}x{height}"
+            );
+
+            let held = draw(&cleanup_app(), width, height);
+            assert!(
+                held.contains("safety storage") || held.contains("holding area"),
+                "{width}x{height}"
+            );
+
+            let outcome = draw(&outcome_app(), width, height);
+            assert!(outcome.contains("CLEANUP COMPLETE"), "{width}x{height}");
+            assert!(outcome.contains("Items removed"), "{width}x{height}");
+        }
     }
 
     #[test]
-    fn summary_table_columns_align_at_every_width() {
-        let summary = crate::tui::cleanup_summary::summarize(&table_report());
-        let glyphs = crate::tui::guided::BarGlyphs::unicode();
-        for width in [100_u16, 80] {
-            let lines = super::summary_table(&summary, width, 40, 40, glyphs);
-            let rows = rendered_lines(&lines);
-            let header = rows
-                .iter()
-                .find(|line| line.contains("CATEGORY"))
-                .expect("table header");
-            let category_x = header.find("CATEGORY").expect("category column");
-            let status_x = header.find("STATUS").expect("status column");
-            let share_token = header.find("SHARE").expect("share column");
-            let share_x = share_token - 13;
-            let disk_x = share_x - 1 - 9;
-            assert_eq!(chars_at(header, disk_x, 9).trim(), "ON DISK");
-            assert_eq!(chars_at(header, status_x, 6), "STATUS");
-            assert_eq!(chars_at(header, category_x, 16).trim(), "CATEGORY");
-
-            let mut rows_seen = 0_usize;
-            for line in &rows {
-                let name = chars_at(line, category_x, 16);
-                let Some(group) = summary
-                    .groups
+    fn recovery_and_holding_share_the_content_column() {
+        for (width, height) in [(100_u16, 30_u16), (80, 24)] {
+            let app = outcome_app();
+            let lines = draw_lines(&app, width, height);
+            let title_x = leading_spaces(
+                lines
                     .iter()
-                    .find(|group| group.group.name() == name.trim())
-                else {
-                    continue;
-                };
-                assert_eq!(line.chars().count(), usize::from(width), "line {line:?}");
-                rows_seen += 1;
-                assert_eq!(chars_at(line, status_x - 1, 1), " ");
-                assert_ne!(chars_at(line, status_x, 1).trim(), "");
-                assert_eq!(chars_at(line, disk_x - 1, 1), " ");
-                let disk = chars_at(line, disk_x, 9);
-                let expected = if group.safe_bytes > 0 {
-                    crate::tui::guided::format_size(group.safe_bytes)
-                } else {
-                    "—".to_owned()
-                };
-                assert_eq!(disk.trim(), expected);
-                if disk.chars().count() > expected.chars().count() {
-                    assert!(
-                        disk.starts_with(' '),
-                        "size must be right-aligned: {disk:?}"
-                    );
-                }
-                let bar = chars_at(line, share_x, 18);
-                assert_eq!(bar.chars().count(), 18);
-                let filled = bar.chars().filter(|glyph| *glyph == glyphs.safe).count();
-                if group.safe_bytes == 0 {
-                    assert_eq!(filled, 0, "zero rows must not show a bar: {bar:?}");
-                } else {
-                    assert!(filled >= 1, "non-zero rows need at least one cell: {bar:?}");
-                }
+                    .find(|line| {
+                        line.contains("CLEANUP COMPLETE") || line.contains("CLEANUP NEEDS")
+                    })
+                    .expect("result title"),
+            );
+            let cleaned = lines
+                .iter()
+                .find(|line| line.contains("Items removed:"))
+                .expect("cleaned line");
+            assert_eq!(leading_spaces(cleaned), title_x);
+            let action = lines
+                .iter()
+                .find(|line| line.contains("Permanently free disk space"))
+                .expect("result action");
+            assert_eq!(leading_spaces(action), title_x);
+            for line in &lines {
+                assert_eq!(line.chars().count(), usize::from(width));
             }
-            assert_eq!(rows_seen, summary.groups.len());
-        }
-    }
-
-    #[test]
-    fn summary_table_omits_share_with_one_non_zero_row() {
-        let summary = crate::tui::cleanup_summary::summarize(&discovery_report());
-        let glyphs = crate::tui::guided::BarGlyphs::unicode();
-        let rows = rendered_lines(&super::summary_table(&summary, 100, 40, 40, glyphs));
-        let header = rows
-            .iter()
-            .find(|line| line.contains("CATEGORY"))
-            .expect("table header");
-        assert!(!header.contains("SHARE"), "{header:?}");
-        assert!(header.contains("ON DISK"), "{header:?}");
-    }
-
-    #[test]
-    fn summary_table_drops_bars_before_status_at_mid_width() {
-        let summary = crate::tui::cleanup_summary::summarize(&table_report());
-        let glyphs = crate::tui::guided::BarGlyphs::unicode();
-        let lines = super::summary_table(&summary, 70, 40, 24, glyphs);
-        let rows = rendered_lines(&lines);
-        let header = rows
-            .iter()
-            .find(|line| line.contains("CATEGORY"))
-            .expect("table header");
-        assert!(
-            !header.contains("SHARE"),
-            "bar column must drop first: {header:?}"
-        );
-        assert!(header.contains("ON DISK"), "{header:?}");
-        let category_x = header.find("CATEGORY").expect("category");
-        let disk_x = header.find("ON DISK").expect("on disk") - 2;
-        for line in &rows {
-            assert_eq!(line.chars().count(), 70, "line {line:?}");
-        }
-        for group in &summary.groups {
-            let line = rows
-                .iter()
-                .find(|line| chars_at(line, category_x, 16).trim() == group.group.name())
-                .unwrap_or_else(|| panic!("missing row {}", group.group.name()));
-            assert_eq!(chars_at(line, disk_x - 1, 1), " ", "{line:?}");
-            assert_eq!(
-                line.trim_end().chars().count(),
-                disk_x + 9,
-                "ON DISK must end the row: {line:?}"
-            );
-            let disk = chars_at(line, disk_x, 9);
-            let expected = if group.safe_bytes > 0 {
-                crate::tui::guided::format_size(group.safe_bytes)
-            } else {
-                "—".to_owned()
-            };
-            assert_eq!(disk.trim(), expected);
-        }
-    }
-
-    #[test]
-    fn summary_table_hides_status_and_share_at_forty_columns() {
-        let summary = crate::tui::cleanup_summary::summarize(&table_report());
-        let glyphs = crate::tui::guided::BarGlyphs::unicode();
-        let lines = super::summary_table(&summary, 40, 10, 12, glyphs);
-        let rows = rendered_lines(&lines);
-        assert!(
-            !rows.iter().any(|line| line.contains("CATEGORY")),
-            "{rows:?}"
-        );
-        assert!(!rows.iter().any(|line| line.contains("SHARE")), "{rows:?}");
-        let size_x = 40_usize - 9;
-        let mut seen = 0;
-        for line in &rows {
-            let name = chars_at(line, 0, size_x).trim_end().to_owned();
-            let Some(group) = summary
-                .groups
-                .iter()
-                .find(|group| group.group.name() == name)
-            else {
-                continue;
-            };
-            seen += 1;
-            let size = chars_at(line, size_x, 9);
-            let expected = if group.safe_bytes > 0 {
-                crate::tui::guided::format_size(group.safe_bytes)
-            } else {
-                "—".to_owned()
-            };
-            assert_eq!(size.trim(), expected, "{line:?}");
-        }
-        assert_eq!(seen, summary.groups.len(), "name and size rows: {rows:?}");
-    }
-
-    #[test]
-    fn summary_legend_reconciles_with_counts_and_disk() {
-        let app = table_summary_app();
-        let lines = draw_lines(&app, 100, 30);
-        let summary = crate::tui::cleanup_summary::summarize(&table_report());
-        let used = volume().used_bytes.min(volume().total_bytes);
-        let free = volume().total_bytes.saturating_sub(used);
-        let expected = [
-            ("Safe to move", summary.safe_bytes),
-            (
-                "Left alone",
-                summary.review_bytes.saturating_add(summary.protected_bytes),
-            ),
-            (
-                "Everything else",
-                used.saturating_sub(
-                    summary.safe_bytes + summary.review_bytes + summary.protected_bytes,
-                ),
-            ),
-            ("Free", free),
-        ];
-        for (label, value) in expected {
-            let line = lines
-                .iter()
-                .find(|line| line.contains(label) && (line.contains('█') || line.contains('░')))
-                .unwrap_or_else(|| panic!("missing legend row {label}"));
-            assert!(
-                line.trim_end()
-                    .ends_with(&crate::tui::guided::format_size(value)),
-                "legend {label} must end with its size: {line:?}"
-            );
-        }
-        assert_eq!(
-            summary.safe_bytes,
-            summary
-                .groups
-                .iter()
-                .map(|group| group.safe_bytes)
-                .sum::<u64>()
-        );
-        assert_eq!(
-            summary.review_bytes,
-            summary
-                .groups
-                .iter()
-                .map(|group| group.review_bytes)
-                .sum::<u64>()
-        );
-        assert_eq!(
-            summary.protected_bytes,
-            summary
-                .groups
-                .iter()
-                .map(|group| group.protected_bytes)
-                .sum::<u64>()
-        );
-        let counts = lines
-            .iter()
-            .find(|line| line.contains("safe to move"))
-            .expect("counts line");
-        assert!(counts.contains(&format!(
-            "{} safe to move",
-            crate::tui::guided::format_count(summary.safe_items)
-        )));
-        assert!(counts.contains(&format!(
-            "{} left alone",
-            crate::tui::guided::format_count(summary.review_items + summary.protected_items)
-        )));
-        let safe_count: usize = summary.groups.iter().map(|group| group.safe_items).sum();
-        let left_count: usize = summary
-            .groups
-            .iter()
-            .map(|group| group.review_items + group.protected_items)
-            .sum();
-        assert_eq!(safe_count, summary.safe_items);
-        assert_eq!(left_count, summary.review_items + summary.protected_items);
-        let (safe, left, other, free) = {
-            let used = volume().used_bytes.min(volume().total_bytes);
-            (
-                summary.safe_bytes.min(used),
-                summary
-                    .review_bytes
-                    .saturating_add(summary.protected_bytes)
-                    .min(used.saturating_sub(summary.safe_bytes.min(used))),
-                used.saturating_sub(summary.safe_bytes.min(used))
-                    .saturating_sub(
-                        summary
-                            .review_bytes
-                            .saturating_add(summary.protected_bytes)
-                            .min(used.saturating_sub(summary.safe_bytes.min(used))),
-                    ),
-                volume().total_bytes.saturating_sub(used),
-            )
-        };
-        assert_eq!(safe + left + other + free, used + free);
-    }
-
-    #[test]
-    fn summary_ascii_fallback_has_no_non_ascii_characters() {
-        let summary = crate::tui::cleanup_summary::summarize(&table_report());
-        let usage = crate::tui::welcome::DiskUsage {
-            used_bytes: volume().used_bytes,
-            total_bytes: volume().total_bytes,
-        };
-        let glyphs = crate::tui::guided::BarGlyphs::ascii();
-        let mut lines = super::summary_table(&summary, 100, 25, 24, glyphs);
-        lines.extend(super::summary_legend(&summary, Some(usage), 100, glyphs));
-        assert!(lines.len() >= 10);
-        for line in &lines {
-            let text: String = line
-                .spans
-                .iter()
-                .map(|span| span.content.to_string())
-                .collect();
-            assert!(
-                text.is_ascii(),
-                "ASCII fallback leaked non-ASCII text: {text:?}"
-            );
         }
     }
 
@@ -5455,136 +8754,424 @@ mod tests {
     }
 
     #[test]
-    fn home_after_scan_and_summary_render_the_same_widget() {
+    fn guided_layout_is_left_anchored_at_the_margin() {
         for (width, height) in [(120_u16, 40_u16), (100, 30), (80, 24), (40, 12)] {
-            let mut app = table_summary_app();
-            let home = draw(&app, width, height);
-            let home_lines = draw_lines(&app, width, height);
-            let home_x = leading_spaces(
-                home_lines
-                    .iter()
-                    .find(|line| line.contains("Safe to move:"))
-                    .expect("headline"),
-            );
-            app.set_view(crate::tui::app::View::Summary);
-            let summary = draw(&app, width, height);
-            assert_eq!(home, summary, "Home and Summary must share one widget");
-
-            let lines = draw_lines(&app, width, height);
-            for needle in ["Safe to move:", "Your disk:", "Safe to move"] {
-                if let Some(line) = lines.iter().find(|line| line.contains(needle)) {
-                    assert_eq!(
-                        leading_spaces(line),
-                        home_x,
-                        "{needle:?} must share the content column edge: {line:?}"
+            let mut results = home_with_discovery();
+            results.on_key(key(crossterm::event::KeyCode::Enter));
+            let mut review = home_with_discovery();
+            review.on_key(key(crossterm::event::KeyCode::Enter));
+            review.on_key(key(crossterm::event::KeyCode::Enter));
+            for (name, app) in [
+                ("results", results),
+                ("review", review),
+                ("recovery", outcome_app()),
+            ] {
+                for line in draw_lines(&app, width, height) {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let x = leading_spaces(&line);
+                    assert!(
+                        x == usize::from(super::CONTENT_MARGIN)
+                            || x == usize::from(super::CONTENT_MARGIN) + 2,
+                        "{name} {width}x{height}: first char at {x}: {line:?}"
                     );
                 }
             }
-            for line in &lines {
-                assert_eq!(line.chars().count(), usize::from(width), "line {line:?}");
-            }
-            for (width, _) in [(100_u16, 30_u16), (80, 24)] {
-                if width == 100 || width == 80 {
-                    let _ = width;
+            for app in
+                vec![table_summary_app(), zero_app(), cleanup_app(), idle_app()].into_boxed_slice()
+            {
+                for line in draw_lines(&app, width, height) {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let x = leading_spaces(&line);
+                    assert!(
+                        x >= usize::from(super::CONTENT_MARGIN)
+                            && x <= usize::from(super::CONTENT_MARGIN) + 1,
+                        "overview {width}x{height}: first char at {x}: {line:?}"
+                    );
                 }
             }
-            if width >= 80 {
-                let header = lines
-                    .iter()
-                    .find(|line| line.contains("CATEGORY"))
-                    .unwrap_or_else(|| panic!("table header at {width}x{height}: {lines:?}"));
-                assert_eq!(leading_spaces(header), home_x);
-            }
-            let action = lines
-                .iter()
-                .find(|line| line.contains("Move safe items"))
-                .expect("primary action");
-            assert_eq!(leading_spaces(action), home_x);
         }
     }
 
     #[test]
-    fn guided_states_render_at_the_full_size_matrix() {
-        for (width, height) in [(120_u16, 40_u16), (100, 30), (80, 24), (40, 12)] {
-            let before = draw(&idle_app(), width, height);
-            assert!(
-                before.contains("READY TO CHECK"),
-                "{width}x{height}: {before}"
-            );
-            assert!(
-                before.contains("Check my disk"),
-                "{width}x{height}: {before}"
-            );
+    fn review_selection_only_allows_safe_rows() {
+        let mut app = table_summary_app();
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        assert_eq!(app.view(), crate::tui::app::View::Review);
+        let (bytes, items) = app.selected_totals();
+        assert!(bytes > 0 && items > 0);
+        app.on_key(key(crossterm::event::KeyCode::Char('n')));
+        assert_eq!(app.selected_totals(), (0, 0));
+        app.on_key(key(crossterm::event::KeyCode::Char('a')));
+        assert_eq!(app.selected_totals(), (bytes, items));
 
-            let checking = draw(&pending_app(), width, height);
-            assert!(
-                checking.contains("CHECKING YOUR DISK"),
-                "checking title {width}x{height}: {checking}"
-            );
-            assert!(
-                checking.contains("Checking…"),
-                "checking footer {width}x{height}: {checking}"
-            );
-
-            let one = draw(&home_with_discovery(), width, height);
-            assert!(
-                one.contains("Safe to move: 4.1 kB"),
-                "{width}x{height}: {one}"
-            );
-            assert!(one.contains("Node.js builds"), "{width}x{height}: {one}");
-
-            let several = draw(&table_summary_app(), width, height);
-            assert!(
-                several.contains("Safe to move: 12.3 MB"),
-                "several {width}x{height}: {several}"
-            );
-            assert!(
-                several.contains("npm") || several.contains("Left alone"),
-                "{width}x{height}"
-            );
-
-            let nothing = draw(&zero_app(), width, height);
-            assert!(
-                nothing.contains("Safe to move: 0 B"),
-                "{width}x{height}: {nothing}"
-            );
-
-            let held = draw(&cleanup_app(), width, height);
-            assert!(held.contains("holding area"), "{width}x{height}: {held}");
-
-            let outcome = draw(&outcome_app(), width, height);
-            assert!(outcome.contains("MOVED"), "{width}x{height}: {outcome}");
-            assert!(outcome.contains("FREED"), "{width}x{height}: {outcome}");
+        let summary = app.cleanup_summary().expect("summary");
+        let rows = crate::tui::cleanup_summary::category_rows(&summary);
+        let attention_only = rows
+            .iter()
+            .position(|row| !row.has_safe() && row.needs_attention())
+            .expect("checking-only row");
+        let before = app.selected_totals();
+        app.toggle_review_row(attention_only);
+        assert_eq!(app.selected_totals(), before);
+        // The refusal explains itself instead of silently doing nothing.
+        let notice = app.notice().expect("protected toggle explains itself");
+        assert!(
+            notice.contains("Kept safe") || notice.contains("need checking"),
+            "{notice}"
+        );
+        // The selection screen shows every category row (never a blank
+        // screen), with obvious navigation in the footer.
+        let text = draw(&app, 100, 30);
+        for name in [
+            "npm / Node.js",
+            "Python caches",
+            "Temporary files",
+            "OpenCode",
+            "Claude Code",
+            "Other",
+        ] {
+            assert!(text.contains(name), "row {name} missing: {text}");
         }
+        assert!(text.contains("REVIEW WHAT WILL BE CLEANED"), "{text}");
+        assert!(text.contains("j/k"), "footer navigation hint: {text}");
+        assert!(text.contains("space safe"), "{text}");
+        assert!(text.contains("x needs review"), "{text}");
     }
 
     #[test]
-    fn result_and_holding_share_the_content_column() {
-        for (width, height) in [(100_u16, 30_u16), (80, 24)] {
-            let app = outcome_app();
-            let lines = draw_lines(&app, width, height);
-            let title_x = leading_spaces(
-                lines
-                    .iter()
-                    .find(|line| {
-                        line.contains("CLEANUP COMPLETE") || line.contains("CLEANUP NEEDS")
-                    })
-                    .expect("result title"),
+    fn opencode_and_claude_are_attention_not_recovery() {
+        let mut app = table_summary_app();
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        let text = draw(&app, 100, 30);
+        let opencode = text
+            .lines()
+            .find(|line| line.contains("OpenCode"))
+            .expect("OpenCode row");
+        assert!(
+            opencode.contains("This feature is not included in this version"),
+            "{opencode}"
+        );
+        assert!(
+            !opencode.contains("GB"),
+            "protected data must not claim size: {opencode}"
+        );
+        let claude = text
+            .lines()
+            .find(|line| line.contains("Claude Code"))
+            .expect("Claude row");
+        assert!(claude.contains("needs safety check"), "{claude}");
+        assert!(!text.contains("OpenCode database"), "{text}");
+    }
+
+    /// Every blocked condition must have a specific, honest explanation.
+    ///
+    /// Only a proven-safe status may read as clear; the old generic
+    /// "Not verified" must not survive for any specific condition.
+    #[test]
+    fn opencode_status_labels_are_honest() {
+        use crate::tui::app::{OpenCodeBlocked, OpenCodeProbe, OpenCodeStatus};
+
+        let checked = OpenCodeStatus {
+            supported: true,
+            available: true,
+            probe: OpenCodeProbe::Checked(None),
+            size: Some(8_600_000_000),
+        };
+
+        let cases = [
+            (
+                OpenCodeBlocked::Checking,
+                "Checking whether OpenCode is fully closed",
+                "Checking",
+                "Checking whether OpenCode is fully closed.",
+            ),
+            (
+                OpenCodeBlocked::ProcessRunning,
+                "OpenCode is running — kept safe",
+                "Running",
+                "OpenCode is still running. Close it, then check again.",
+            ),
+            (
+                OpenCodeBlocked::BackgroundProcess,
+                "In use — a background process has the database open",
+                "In use",
+                "A background process is still using the database.",
+            ),
+            (
+                OpenCodeBlocked::DatabaseLocked,
+                "The database is still locked",
+                "Locked",
+                "The database is still locked.",
+            ),
+            (
+                OpenCodeBlocked::JournalPresent,
+                "A recovery journal is still present",
+                "Recovery pending",
+                "A recovery journal is still present. The database may not have closed cleanly.",
+            ),
+            (
+                OpenCodeBlocked::Unverified,
+                "Could not verify — see details",
+                "Could not verify",
+                "CleanForge could not verify that the database is safe.",
+            ),
+        ];
+        for (blocked, wide, narrow, message) in cases {
+            let status = OpenCodeStatus {
+                probe: OpenCodeProbe::Checked(Some(blocked)),
+                ..checked
+            };
+            let wide_label = super::opencode_attention_label(status, 80)
+                .unwrap_or_else(|| panic!("{blocked:?} must raise a label"))
+                .0;
+            assert_eq!(wide_label, wide, "{blocked:?}");
+            assert_ne!(wide_label, "Not verified", "{blocked:?}");
+            assert_eq!(
+                super::opencode_attention_label(status, 40)
+                    .unwrap_or_else(|| panic!("{blocked:?} must raise a label"))
+                    .0,
+                narrow,
+                "{blocked:?}"
             );
-            let moved = lines
-                .iter()
-                .find(|line| line.contains("MOVED"))
-                .expect("moved line");
-            assert_eq!(leading_spaces(moved), title_x);
-            let action = lines
-                .iter()
-                .find(|line| line.contains("[ ENTER ] Done"))
-                .expect("result action");
-            assert_eq!(leading_spaces(action), title_x);
-            for line in &lines {
-                assert_eq!(line.chars().count(), usize::from(width));
-            }
+            assert_eq!(super::opencode_message(status), message, "{blocked:?}");
         }
+
+        let unsupported = OpenCodeStatus::default();
+        assert_eq!(
+            super::opencode_attention_label(unsupported, 80)
+                .expect("unsupported label")
+                .0,
+            "This feature is not included in this version"
+        );
+
+        let missing = OpenCodeStatus {
+            supported: true,
+            available: false,
+            probe: OpenCodeProbe::Unchecked,
+            size: None,
+        };
+        assert!(
+            super::opencode_attention_label(missing, 80).is_none(),
+            "a missing database is not a safety alarm"
+        );
+        assert_eq!(
+            super::opencode_message(missing),
+            "The OpenCode database was not found."
+        );
+    }
+
+    /// A finished probe reports its verdict; a probe that never ran claims
+    /// nothing about the database.
+    #[test]
+    fn opencode_probe_verdicts_are_explicit() {
+        use crate::tui::app::{OpenCodeProbe, OpenCodeStatus};
+
+        let safe = OpenCodeStatus {
+            supported: true,
+            available: true,
+            probe: OpenCodeProbe::Checked(None),
+            size: Some(8_600_000_000),
+        };
+        assert!(
+            super::opencode_attention_label(safe, 80).is_none(),
+            "a proven-safe status must not raise an alarm"
+        );
+        assert_eq!(
+            super::opencode_clear_label(safe, 80)
+                .expect("a proven-safe probe reports its result")
+                .0,
+            "Fully closed"
+        );
+        assert_eq!(
+            super::opencode_clear_label(safe, 40)
+                .expect("narrow label")
+                .0,
+            "Closed"
+        );
+        assert!(
+            super::opencode_message(safe).contains("not running"),
+            "{}",
+            super::opencode_message(safe)
+        );
+
+        let unchecked = OpenCodeStatus {
+            supported: true,
+            available: true,
+            probe: OpenCodeProbe::Unchecked,
+            size: None,
+        };
+        assert!(
+            super::opencode_attention_label(unchecked, 80).is_none(),
+            "an unchecked database raises no alarm"
+        );
+        assert!(
+            super::opencode_clear_label(unchecked, 80).is_none(),
+            "an unchecked database must not be reported as closed"
+        );
+        assert_eq!(
+            super::opencode_message(unchecked),
+            "No safety check has run for this database yet."
+        );
+    }
+
+    /// `t check again` is prepended only when a recheck is actually offered.
+    #[test]
+    fn recheck_hint_is_prepended_only_when_offered() {
+        assert_eq!(
+            super::with_recheck("d details   ·   ? help", false),
+            "d details   ·   ? help"
+        );
+        assert_eq!(
+            super::with_recheck("d details   ·   ? help", true),
+            "t check again   ·   d details   ·   ? help"
+        );
+        assert_eq!(
+            super::with_recheck("S rescan · d details · ? help", true),
+            "t check again · S rescan · d details · ? help"
+        );
+    }
+
+    /// A specific safety condition is visible before anything is scanned, and
+    /// a proven-safe status reads as a result rather than as an alarm or as
+    /// "not scanned".
+    #[cfg(all(target_os = "linux", feature = "sqlite"))]
+    #[test]
+    fn opencode_safety_condition_outranks_not_scanned() {
+        use crate::tui::app::{OpenCodeBlocked, OpenCodeProbe, OpenCodeStatus};
+
+        let mut app = idle_app();
+        let open_code = crate::tui::cleanup_summary::category_rows(
+            &crate::tui::cleanup_summary::CleanupSummary::default(),
+        )
+        .into_iter()
+        .find(|row| row.name == "OpenCode")
+        .expect("OpenCode row");
+
+        app.set_opencode_probe_for_test(
+            OpenCodeStatus {
+                supported: true,
+                available: true,
+                probe: OpenCodeProbe::Checked(Some(OpenCodeBlocked::DatabaseLocked)),
+                size: None,
+            },
+            vec!["SQLite lock held on opencode.db".to_owned()],
+        );
+        let (label, _) = super::overview_status(&app, &open_code, false, 110);
+        assert_eq!(
+            label, "The database is still locked",
+            "a blocker outranks the scan placeholder"
+        );
+        assert_ne!(label, "Not verified");
+        assert!(draw(&app, 110, 32).contains("t check again"));
+
+        app.set_opencode_probe_for_test(
+            OpenCodeStatus {
+                supported: true,
+                available: true,
+                probe: OpenCodeProbe::Checked(None),
+                size: None,
+            },
+            Vec::new(),
+        );
+        let (label, _) = super::overview_status(&app, &open_code, false, 110);
+        assert_eq!(
+            label, "Fully closed",
+            "a proven-safe probe must report its result"
+        );
+        assert_ne!(label, "Not scanned");
+        assert_ne!(label, "Not verified");
+        assert!(
+            app.opencode_status().recheckable(),
+            "OpenCode can start again, so a recheck stays offered"
+        );
+
+        // Before any probe there is no verdict, so the row falls back to the
+        // ordinary scan placeholder instead of claiming a database state.
+        app.set_opencode_probe_for_test(
+            OpenCodeStatus {
+                supported: true,
+                available: true,
+                probe: OpenCodeProbe::Unchecked,
+                size: None,
+            },
+            Vec::new(),
+        );
+        let (label, _) = super::overview_status(&app, &open_code, false, 110);
+        assert_eq!(label, "Not scanned");
+        let (label, _) = super::overview_status(&app, &open_code, true, 110);
+        assert_ne!(label, "Fully closed", "an unchecked probe claims nothing");
+    }
+
+    /// The exact probe diagnostics stay in the secondary Details/Why view.
+    #[cfg(all(target_os = "linux", feature = "sqlite"))]
+    #[test]
+    fn why_panel_keeps_exact_probe_diagnostics() {
+        use crate::tui::app::{OpenCodeBlocked, OpenCodeStatus, View};
+        use crossterm::event::KeyCode;
+
+        let mut app = home_with_discovery();
+        app.set_opencode_probe_for_test(
+            OpenCodeStatus {
+                supported: true,
+                available: true,
+                probe: crate::tui::app::OpenCodeProbe::Checked(Some(
+                    OpenCodeBlocked::BackgroundProcess,
+                )),
+                size: Some(4_096),
+            },
+            vec!["process 7 has an open handle on /data/opencode.db".to_owned()],
+        );
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.view(), View::Why);
+
+        let summary = app.cleanup_summary().expect("discovery summary");
+        let rows = crate::tui::cleanup_summary::category_rows(&summary);
+        let open_code = rows
+            .iter()
+            .position(|row| row.name == "OpenCode")
+            .expect("OpenCode row");
+        for _ in 0..open_code {
+            app.on_key(key(KeyCode::Char('j')));
+        }
+
+        let text = draw(&app, 110, 32);
+        assert!(text.contains("WHY IS THIS HERE?"), "{text}");
+        assert!(
+            text.contains("A background process is still using the database."),
+            "{text}"
+        );
+        assert!(text.contains("DETAILS"), "{text}");
+        assert!(
+            text.contains("process 7 has an open handle on /data/opencode.db"),
+            "{text}"
+        );
+        assert!(text.contains("t check again"), "{text}");
+        assert!(!text.contains("Not verified"), "{text}");
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sqlite"))]
+    #[test]
+    fn opencode_screen_explains_unavailable_feature() {
+        let mut app = idle_app().with_opencode(crate::tui::opencode::OpenCodeState::unavailable());
+        app.on_key(key(crossterm::event::KeyCode::Char('o')));
+        for _ in 0..100 {
+            app.poll();
+            if !app.opencode().is_busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("OPENCODE CLEANUP"), "{text}");
+        assert!(
+            text.contains("This feature is not included in this version"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -5611,20 +9198,25 @@ mod tests {
             quarantine.toggle_view();
         }
         let home = home_with_discovery();
-        let mut summary = home_with_discovery();
-        summary.on_key(key(crossterm::event::KeyCode::Enter));
+        let mut results_one = home_with_discovery();
+        results_one.on_key(key(crossterm::event::KeyCode::Enter));
+        let overview_several = table_summary_app();
+        let mut why = table_summary_app();
+        why.on_key(key(crossterm::event::KeyCode::Char('d')));
+        let mut results_several = table_summary_app();
+        results_several.on_key(key(crossterm::event::KeyCode::Enter));
+        let mut review_app = table_summary_app();
+        review_app.on_key(key(crossterm::event::KeyCode::Enter));
+        review_app.on_key(key(crossterm::event::KeyCode::Enter));
+        let mut nothing_results = zero_app();
+        nothing_results.on_key(key(crossterm::event::KeyCode::Enter));
         let mut confirmation = home_with_discovery();
         confirmation
             .plan_mut()
             .build_and_wait(&discovery_report(), None);
         confirmation.plan_mut().request_execution();
-        confirmation.on_key(key(crossterm::event::KeyCode::Enter));
-        let mut result = home_with_discovery();
-        result.plan_mut().build_and_wait(&discovery_report(), None);
-        result.plan_mut().request_execution();
-        result.on_key(key(crossterm::event::KeyCode::Enter));
-        result.plan_mut().approve();
-        result.poll();
+        confirmation.set_view(crate::tui::app::View::Review);
+        let result = outcome_app();
         let mut held = cleanup_app();
         held.on_key(key(crossterm::event::KeyCode::Char('r')));
         let mut advanced = idle_app();
@@ -5632,13 +9224,16 @@ mod tests {
         let new_states: Vec<(&str, App)> = vec![
             ("first-run", idle_app()),
             ("checking", pending_app()),
-            ("home-with-scan", home),
-            ("home-several-rows", table_summary_app()),
+            ("overview-one", home),
+            ("overview-several", overview_several),
+            ("results-one", results_one),
+            ("results-several", results_several),
+            ("review", review_app),
+            ("why", why),
             ("nothing-safe", zero_app()),
-            ("summary-planning", summary),
-            ("summary-table", table_summary_app()),
-            ("cleanup-confirmation", confirmation),
-            ("cleanup-result", result),
+            ("nothing-safe-results", nothing_results),
+            ("confirmation", confirmation),
+            ("recovery", result),
             ("holding-area", held),
             ("advanced-overview", advanced),
         ];
@@ -5699,5 +9294,703 @@ mod tests {
     fn narrow_discovery_view_still_renders() {
         let text = draw(&discovery_app(), 60, 18);
         assert!(text.contains("CleanForge"));
+    }
+
+    #[test]
+    fn ai_wizard_settings_and_agent_screens_render_without_secrets() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let paths = crate::metadata::MetadataPaths::new(dir.path()).expect("paths");
+        let fake = crate::tui::agent::FakeAgentService::new(false, None);
+        let mut app = idle_app().with_ai(
+            Box::new(fake),
+            paths,
+            crate::agent::config::AiSettings::default(),
+        );
+        // Wizard intro and key screens at several sizes.
+        app.start_ai_setup();
+        for (width, height) in [(120_u16, 40_u16), (80, 24), (40, 12)] {
+            let text = draw(&app, width, height);
+            assert!(text.contains("Connect AI"), "{width}x{height}: {text}");
+            assert!(text.contains("skip for now"), "{width}x{height}: {text}");
+        }
+        let press = |app: &mut App, code: KeyCode| {
+            app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        press(&mut app, KeyCode::Enter);
+        for character in "sk-or-v1-renderkey".chars() {
+            press(&mut app, KeyCode::Char(character));
+        }
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("Your OpenRouter API key"), "{text}");
+        assert!(
+            !text.contains("renderkey"),
+            "the typed key must be masked: {text}"
+        );
+        press(&mut app, KeyCode::Enter);
+        app.poll();
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("Connection successful"), "{text}");
+        // Skip out of the wizard and open AI settings.
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('s'));
+        assert!(app.ai_setup().is_none());
+        press(&mut app, KeyCode::Char('m'));
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("AI settings"), "{text}");
+        assert!(text.contains("Not connected"), "{text}");
+        assert!(text.contains("Muse Ember 1.1"), "{text}");
+        assert!(text.contains("Nemotron 3.5 Super VL"), "{text}");
+        // Agent screen idle state.
+        app.set_view(crate::tui::app::View::Agent);
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("Check My Computer"), "{text}");
+        assert!(!text.contains("renderkey"), "no secret anywhere: {text}");
+    }
+
+    #[test]
+    fn ai_settings_long_failure_message_renders_without_overflow() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let paths = crate::metadata::MetadataPaths::new(dir.path()).expect("paths");
+        let fake = crate::tui::agent::FakeAgentService::new(true, Some("sk-or-v1-stored"));
+        fake.set_test_outcome(crate::agent::provider::ConnectionOutcome::Failed(
+            "y".repeat(600),
+        ));
+        let ai = crate::agent::config::AiSettings {
+            setup: crate::agent::config::SetupState::Connected,
+            ..crate::agent::config::AiSettings::default()
+        };
+        let mut app = idle_app().with_ai(Box::new(fake), paths, ai);
+        app.on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(app.view(), crate::tui::app::View::AiSettings);
+        app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        app.poll();
+        for (width, height) in [(40_u16, 12_u16), (100, 30)] {
+            let text = draw(&app, width, height);
+            assert!(text.contains("AI settings"), "{width}x{height}: {text}");
+            assert!(
+                text.contains("Connection failed"),
+                "{width}x{height}: {text}"
+            );
+            assert!(
+                !text.contains(&"y".repeat(200)),
+                "{width}x{height}: untruncated error overflowed: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn ai_settings_shows_shared_status_and_per_model_availability() {
+        use crate::agent::provider::ModelAvailability;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let paths = crate::metadata::MetadataPaths::new(dir.path()).expect("paths");
+        let fake = crate::tui::agent::FakeAgentService::new(true, Some("sk-or-v1-stored"));
+        fake.set_test_models(vec![
+            crate::tui::agent::FakeAgentService::probe(
+                crate::agent::config::MODEL_CHOICES[0].id,
+                ModelAvailability::Available,
+            ),
+            crate::tui::agent::FakeAgentService::probe(
+                crate::agent::config::MODEL_CHOICES[1].id,
+                ModelAvailability::Unavailable,
+            ),
+        ]);
+        let ai = crate::agent::config::AiSettings {
+            setup: crate::agent::config::SetupState::Connected,
+            ..crate::agent::config::AiSettings::default()
+        };
+        let mut app = idle_app().with_ai(Box::new(fake), paths, ai);
+        app.on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        app.poll();
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("Connected"), "{text}");
+        assert!(text.contains("API key:"), "{text}");
+        assert!(text.contains("Saved"), "{text}");
+        assert!(text.contains("Muse Ember 1.1"), "{text}");
+        assert!(text.contains("Nemotron 3.5 Super VL"), "{text}");
+        assert!(text.contains("Available"), "{text}");
+        assert!(text.contains("Unavailable"), "{text}");
+        // Global status stays connected despite one unavailable model.
+        assert!(!text.contains("Not connected"), "{text}");
+    }
+
+    #[allow(clippy::too_many_lines)] // one scripted run exercised at every size
+    #[test]
+    fn agent_result_spec_renders_at_minimum_and_large_sizes() {
+        use crate::tui::agent::AgentService as _;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let paths = crate::metadata::MetadataPaths::new(dir.path()).expect("paths");
+        let fake = crate::tui::agent::FakeAgentService::new(true, Some("sk-or-v1-stored"));
+        fake.push_script(Arc::new(|run| {
+            let report = crate::agent::report::AgentReport {
+                run,
+                task: "Investigate".to_owned(),
+                model: "meta/muse-ember-1.1:free".to_owned(),
+                summary: "The npm cache is large and safe to review via the planner.".to_owned(),
+                findings: vec![crate::agent::report::Finding {
+                    title: "Large npm cache".to_owned(),
+                    status: crate::agent::report::FindingStatus::NeedsInvestigation,
+                    detail: "Generated cache grew over time.".to_owned(),
+                    evidence: vec!["type: folder".to_owned()],
+                    root_cause_confidence: crate::agent::report::Confidence::High,
+                    recommended_next_action: "Review in CleanForge.".to_owned(),
+                    cleanup_blocked: false,
+                    cleanup_blocked_reason: None,
+                    status_corrected: false,
+                }],
+                status: crate::agent::report::ResultStatus::NeedsInvestigation,
+                next_action: "Open the review.".to_owned(),
+                stop: crate::agent::conditions::StopReason::Completed,
+                steps: 2,
+                usage: crate::agent::usage::RunUsage::default(),
+                duration_ms: 65_000,
+                started_unix_ms: 0,
+                parse_ok: true,
+                raw_final_text: String::new(),
+                evidence: vec![crate::agent::report::EvidenceEntry {
+                    tool: "fs_stat".to_owned(),
+                    text: "type: folder".to_owned(),
+                }],
+                final_diagnostics: crate::agent::report::FinalDiagnostics::default(),
+            };
+            (
+                vec![
+                    crate::agent::events::AgentEvent::RunStarted {
+                        run,
+                        task: "Investigate".to_owned(),
+                        model: "meta/muse-ember-1.1:free".to_owned(),
+                    },
+                    crate::agent::events::AgentEvent::RunCompleted {
+                        run,
+                        report: report.clone(),
+                    },
+                ],
+                report,
+            )
+        }));
+        let job = crate::tui::agent::AgentJob {
+            task: "Investigate".to_owned(),
+            context: String::new(),
+            model: "meta/muse-ember-1.1:free".to_owned(),
+            model_label: "Muse Ember 1.1".to_owned(),
+            has_reviewable_candidates: true,
+            max_tokens_per_request: None,
+            pricing: None,
+            roots: Vec::new(),
+            opencode_database: None,
+        };
+        let session = fake.start(job).expect("start");
+        let ai = crate::agent::config::AiSettings {
+            setup: crate::agent::config::SetupState::Connected,
+            ..crate::agent::config::AiSettings::default()
+        };
+        let mut app = idle_app().with_ai(Box::new(fake), paths, ai);
+        app.agent_run_mut()
+            .attach(session, "Investigate", "Muse Ember 1.1");
+        for _ in 0..200 {
+            app.poll();
+            if app.agent_run().report().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(app.agent_run().ui_spec().is_some());
+        app.set_view(crate::tui::app::View::Agent);
+        for (width, height) in [(40_u16, 12_u16), (100, 30)] {
+            let text = draw(&app, width, height);
+            assert!(
+                text.contains("Some items need checking first"),
+                "{width}x{height}: {text}"
+            );
+            assert!(text.contains("Needs checking"), "{width}x{height}: {text}");
+        }
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("Large npm cache"), "{text}");
+        // Default view hides raw tool detail; disk card comes from the
+        // measured volume fixture (300 GiB used, 190 GiB available).
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("61.2% used"), "{text}");
+        assert!(
+            !text.contains("fs_stat"),
+            "raw tool names stay hidden: {text}"
+        );
+        // Simple Mode stays single-column at every width; the disk card
+        // precedes the finding without sharing its row.
+        let wide = draw_lines(&app, 140, 40);
+        let disk_row = wide
+            .iter()
+            .position(|row| row.contains("Disk space"))
+            .expect("disk card");
+        let finding_row = wide
+            .iter()
+            .position(|row| row.contains("Large npm cache"))
+            .expect("finding card");
+        assert!(disk_row < finding_row, "disk before findings: {wide:?}");
+        assert!(
+            !wide
+                .iter()
+                .any(|row| row.contains("Disk space") && row.contains("Large npm cache")),
+            "simple mode must not force two columns: {wide:?}"
+        );
+        // Technical Mode (expanded) uses two columns at wide widths.
+        app.on_key(key(crossterm::event::KeyCode::Char('d')));
+        let technical = draw_lines(&app, 140, 40);
+        assert!(
+            technical
+                .iter()
+                .any(|row| row.contains("Disk space") && row.contains("Large npm cache")),
+            "two-column row missing in technical mode at 140: {technical:?}"
+        );
+        app.on_key(key(crossterm::event::KeyCode::Char('d')));
+        let narrow = draw_lines(&app, 40, 12);
+        assert!(
+            !narrow
+                .iter()
+                .any(|row| row.contains("Disk space") && row.contains("Large npm cache")),
+            "columns must stack at 40: {narrow:?}"
+        );
+        // Details expand finding detail + tool evidence; j scrolls safely.
+        app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("Generated cache grew"), "{text}");
+        assert!(text.contains("fs_stat"), "{text}");
+        assert!(text.contains("Recommended next action"), "{text}");
+    }
+
+    #[test]
+    fn processing_screen_animates_then_transitions_to_the_result() {
+        use crate::tui::agent::AgentService as _;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let paths = crate::metadata::MetadataPaths::new(dir.path()).expect("paths");
+        let fake = crate::tui::agent::FakeAgentService::new(true, Some("sk-or-v1-stored"));
+        fake.push_script(Arc::new(|run| {
+            let report = crate::agent::report::AgentReport {
+                run,
+                task: "Investigate".to_owned(),
+                model: "meta/muse-ember-1.1:free".to_owned(),
+                summary: "Done.".to_owned(),
+                findings: Vec::new(),
+                status: crate::agent::report::ResultStatus::CannotVerify,
+                next_action: String::new(),
+                stop: crate::agent::conditions::StopReason::Completed,
+                steps: 1,
+                usage: crate::agent::usage::RunUsage::default(),
+                duration_ms: 5,
+                started_unix_ms: 0,
+                parse_ok: true,
+                raw_final_text: String::new(),
+                evidence: Vec::new(),
+                final_diagnostics: crate::agent::report::FinalDiagnostics::default(),
+            };
+            (
+                vec![
+                    crate::agent::events::AgentEvent::RunStarted {
+                        run,
+                        task: "Investigate".to_owned(),
+                        model: "meta/muse-ember-1.1:free".to_owned(),
+                    },
+                    crate::agent::events::AgentEvent::Progress {
+                        run,
+                        step: 1,
+                        message: "Asking the AI to investigate".to_owned(),
+                    },
+                    crate::agent::events::AgentEvent::RunCompleted {
+                        run,
+                        report: report.clone(),
+                    },
+                ],
+                report,
+            )
+        }));
+        let job = crate::tui::agent::AgentJob {
+            task: "Investigate".to_owned(),
+            context: String::new(),
+            model: "meta/muse-ember-1.1:free".to_owned(),
+            model_label: "Muse Ember 1.1".to_owned(),
+            has_reviewable_candidates: false,
+            max_tokens_per_request: None,
+            pricing: None,
+            roots: Vec::new(),
+            opencode_database: None,
+        };
+        let session = fake.start(job).expect("start");
+        let ai = crate::agent::config::AiSettings {
+            setup: crate::agent::config::SetupState::Connected,
+            ..crate::agent::config::AiSettings::default()
+        };
+        let mut app = idle_app().with_ai(Box::new(fake), paths, ai);
+        app.agent_run_mut()
+            .attach(session, "Investigate", "Muse Ember 1.1");
+        app.set_view(crate::tui::app::View::Agent);
+        // While running (before any poll), the processing screen shows:
+        // the animated spinner glyphs, a truthful heading, metrics
+        // panel, and a truthful cancel footer — at wide and narrow sizes.
+        for (width, height) in [(40_u16, 12_u16), (100, 30), (140, 40)] {
+            let text = draw(&app, width, height);
+            assert!(
+                ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+                    .iter()
+                    .any(|frame| text.contains(*frame)),
+                "compact braille spinner at {width}x{height}: {text}"
+            );
+            assert!(
+                !text.contains("██"),
+                "no oversized spinner blocks at {width}x{height}: {text}"
+            );
+            assert!(
+                text.contains("Analyzing storage"),
+                "{width}x{height}: {text}"
+            );
+            assert!(text.contains("Cancel"), "{width}x{height}: {text}");
+            assert!(
+                !text.contains("Investigation Results"),
+                "result must not show while running: {text}"
+            );
+        }
+        // Finish: polling transitions to the result; the spinner is gone.
+        for _ in 0..200 {
+            app.poll();
+            if app.agent_run().report().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(app.agent_run().report().is_some());
+        app.set_view(crate::tui::app::View::Agent);
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("Your computer is already clean"), "{text}");
+        assert!(!text.contains("Cancel the check"), "{text}");
+    }
+
+    #[test]
+    fn agent_result_shows_planner_recovery_card_from_the_summary() {
+        use crate::tui::agent::AgentService as _;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let paths = crate::metadata::MetadataPaths::new(dir.path()).expect("paths");
+        let fake = crate::tui::agent::FakeAgentService::new(true, Some("sk-or-v1-stored"));
+        fake.push_script(Arc::new(|run| {
+            let report = crate::agent::report::AgentReport {
+                run,
+                task: "Investigate".to_owned(),
+                model: "meta/muse-ember-1.1:free".to_owned(),
+                summary: "Caches found.".to_owned(),
+                findings: Vec::new(),
+                status: crate::agent::report::ResultStatus::SafeToReview,
+                next_action: "Review the safe items.".to_owned(),
+                stop: crate::agent::conditions::StopReason::Completed,
+                steps: 1,
+                usage: crate::agent::usage::RunUsage::default(),
+                duration_ms: 5,
+                started_unix_ms: 0,
+                parse_ok: true,
+                raw_final_text: String::new(),
+                evidence: Vec::new(),
+                final_diagnostics: crate::agent::report::FinalDiagnostics::default(),
+            };
+            (
+                vec![
+                    crate::agent::events::AgentEvent::RunStarted {
+                        run,
+                        task: "Investigate".to_owned(),
+                        model: "meta/muse-ember-1.1:free".to_owned(),
+                    },
+                    crate::agent::events::AgentEvent::RunCompleted {
+                        run,
+                        report: report.clone(),
+                    },
+                ],
+                report,
+            )
+        }));
+        let job = crate::tui::agent::AgentJob {
+            task: "Investigate".to_owned(),
+            context: String::new(),
+            model: "meta/muse-ember-1.1:free".to_owned(),
+            model_label: "Muse Ember 1.1".to_owned(),
+            has_reviewable_candidates: true,
+            max_tokens_per_request: None,
+            pricing: None,
+            roots: Vec::new(),
+            opencode_database: None,
+        };
+        let session = fake.start(job).expect("start");
+        let ai = crate::agent::config::AiSettings {
+            setup: crate::agent::config::SetupState::Connected,
+            ..crate::agent::config::AiSettings::default()
+        };
+        // grouped_app carries a discovery report with planner-safe items;
+        // finishing the run enriches the spec with the recovery card.
+        let mut app = grouped_app().with_ai(Box::new(fake), paths, ai);
+        app.agent_run_mut()
+            .attach(session, "Investigate", "Muse Ember 1.1");
+        for _ in 0..200 {
+            app.poll();
+            if app.agent_run().report().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        app.set_view(crate::tui::app::View::Agent);
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("SPACE YOU CAN RECOVER"), "{text}");
+        assert!(text.contains("available from safe cleanup"), "{text}");
+        assert!(text.contains("npm / Node.js"), "{text}");
+        assert!(text.contains("review & clean"), "{text}");
+    }
+
+    fn forced_outcome_app(outcome: crate::quarantine::PurgeOutcome) -> (App, Arc<StatefulHolding>) {
+        let service = Arc::new(StatefulHolding::new(&[("op-a", 1024)], &[]));
+        *service.forced_outcome.lock().expect("lock") = Some(outcome);
+        let mut app = stateful_holding_app(service.clone(), &[]);
+        app.on_key(key(crossterm::event::KeyCode::Char('a')));
+        app.on_key(key(crossterm::event::KeyCode::Char('p')));
+        app.on_key(key(crossterm::event::KeyCode::Char('y')));
+        for _ in 0..100 {
+            app.poll();
+            if app.quarantine().last_purge().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.quarantine().last_purge().is_some(), "outcome rendered");
+        (app, service)
+    }
+
+    #[test]
+    fn purge_ui_partial_deletion_reports_accounting_not_success() {
+        let outcome = crate::quarantine::PurgeOutcome {
+            removed: Vec::new(),
+            removed_bytes: 0,
+            free_before: Some(10_000),
+            free_after: Some(12_500),
+            failures: vec![crate::quarantine::PurgeFailure {
+                operation_id: "op-a".to_owned(),
+                reason: "partial deletion: permission denied".to_owned(),
+                partial: true,
+                payload_remains: true,
+                remaining_bytes: Some(1024),
+                deleted_bytes: 2048,
+            }],
+            reconciled: Vec::new(),
+            active_writers: Vec::new(),
+            writer_detection_incomplete: false,
+        };
+        let (app, _) = forced_outcome_app(outcome);
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("REMOVAL DID NOT COMPLETE"), "{text}");
+        assert!(
+            text.contains(
+                "No item was fully removed; 2.0 KiB apparent was deleted before stopping"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("1.0 KiB apparent still stored"), "{text}");
+        assert!(text.contains("Storage reclaimed: 2.4 KiB"), "{text}");
+        assert!(!text.contains("Permanently removed"), "{text}");
+        assert!(!text.contains("nothing was removed"), "{text}");
+    }
+
+    #[test]
+    fn purge_ui_manifest_finalization_failure_is_not_success() {
+        let outcome = crate::quarantine::PurgeOutcome {
+            removed: Vec::new(),
+            removed_bytes: 0,
+            free_before: Some(10_000),
+            free_after: Some(10_000),
+            failures: vec![crate::quarantine::PurgeFailure {
+                operation_id: "op-a".to_owned(),
+                reason: "payload was deleted but the holding list could not be updated: disk full"
+                    .to_owned(),
+                partial: true,
+                payload_remains: false,
+                remaining_bytes: Some(0),
+                deleted_bytes: 2048,
+            }],
+            reconciled: Vec::new(),
+            active_writers: Vec::new(),
+            writer_detection_incomplete: false,
+        };
+        let (app, _) = forced_outcome_app(outcome);
+        let text = draw(&app, 100, 30);
+        assert!(text.contains("REMOVAL DID NOT COMPLETE"), "{text}");
+        assert!(text.contains("could not be finalized"), "{text}");
+        assert!(
+            text.contains("its files were deleted but the holding list could")
+                && text.contains("not be updated"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2.0 KiB apparent was deleted but is not finalized in the holding list"),
+            "{text}"
+        );
+        assert!(text.contains("Storage reclaimed: 0 B"), "{text}");
+        assert!(!text.contains("Permanently removed"), "{text}");
+    }
+
+    #[test]
+    fn purge_ui_zero_and_unavailable_reclaim_are_explicit() {
+        let success = |before, after| crate::quarantine::PurgeOutcome {
+            removed: vec!["op-a".to_owned()],
+            removed_bytes: 2048,
+            free_before: before,
+            free_after: after,
+            failures: Vec::new(),
+            reconciled: Vec::new(),
+            active_writers: Vec::new(),
+            writer_detection_incomplete: false,
+        };
+        let (app, _) = forced_outcome_app(success(Some(10_000), Some(10_000)));
+        let text = draw(&app, 100, 30);
+        assert!(
+            text.contains(
+                "Permanently removed 1 item(s) · 2.0 KiB apparent size deleted from holding"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Storage reclaimed: 0 B (measured free-space change)"),
+            "{text}"
+        );
+
+        let (app, _) = forced_outcome_app(success(None, None));
+        let text = draw(&app, 100, 30);
+        assert!(
+            text.contains("Storage reclaimed: measurement unavailable"),
+            "{text}"
+        );
+        assert!(!text.contains("Storage reclaimed: 0 B"), "{text}");
+    }
+
+    #[test]
+    fn holding_lists_recovery_required_records_for_inspection() {
+        let service = Arc::new(StatefulHolding::new(&[("op-a", 1024)], &[]));
+        {
+            let mut ops = service.ops.lock().expect("lock");
+            let mut record = ops[0].clone();
+            record.operation_id = "op-rec".to_owned();
+            record.original_path = std::path::PathBuf::from("/home/dev/op-rec");
+            record.state = OperationState::RecoveryRequired;
+            record.recovery_from = Some(OperationState::Quarantined);
+            record.purge_started = true;
+            record.message = Some("partial deletion: permission denied".to_owned());
+            ops.push(record);
+        }
+        let app = stateful_holding_app(service, &[]);
+        let text = draw(&app, 100, 30);
+        assert!(
+            text.contains("need inspection after an interrupted operation"),
+            "{text}"
+        );
+        assert!(text.contains("kept for recovery"), "{text}");
+        assert!(
+            text.contains("some stored files may already be gone"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn purge_ui_compact_40x12_keeps_critical_messages_visible() {
+        let partial = crate::quarantine::PurgeOutcome {
+            removed: Vec::new(),
+            removed_bytes: 0,
+            free_before: Some(1000),
+            free_after: Some(2000),
+            failures: vec![crate::quarantine::PurgeFailure {
+                operation_id: "op-a".to_owned(),
+                reason: "partial deletion: permission denied".to_owned(),
+                partial: true,
+                payload_remains: true,
+                remaining_bytes: Some(4),
+                deleted_bytes: 1024,
+            }],
+            reconciled: Vec::new(),
+            active_writers: Vec::new(),
+            writer_detection_incomplete: false,
+        };
+        let (app, _) = forced_outcome_app(partial);
+        let text = draw(&app, 40, 12);
+        assert!(text.contains("REMOVAL DID NOT COMPLETE"), "{text}");
+        assert!(text.contains("1 item(s) not fully removed"), "{text}");
+        assert!(text.contains("Reclaimed: 1000 B"), "{text}");
+
+        let zero = crate::quarantine::PurgeOutcome {
+            removed: Vec::new(),
+            removed_bytes: 0,
+            free_before: Some(1000),
+            free_after: Some(1000),
+            failures: vec![crate::quarantine::PurgeFailure {
+                operation_id: "op-a".to_owned(),
+                reason: "stored object identity no longer matches the record".to_owned(),
+                partial: false,
+                payload_remains: true,
+                remaining_bytes: None,
+                deleted_bytes: 0,
+            }],
+            reconciled: Vec::new(),
+            active_writers: Vec::new(),
+            writer_detection_incomplete: false,
+        };
+        let (app, _) = forced_outcome_app(zero);
+        let text = draw(&app, 40, 12);
+        assert!(text.contains("NOTHING WAS PERMANENTLY REMOVED"), "{text}");
+        assert!(text.contains("1 item(s) refused"), "{text}");
+        assert!(text.contains("No disk space reclaimed"), "{text}");
+
+        let service = Arc::new(StatefulHolding::new(&[("op-a", 1024)], &[]));
+        {
+            let mut ops = service.ops.lock().expect("lock");
+            let mut record = ops[0].clone();
+            record.operation_id = "op-rec".to_owned();
+            record.state = OperationState::RecoveryRequired;
+            record.purge_started = true;
+            record.message = Some("permanent removal in progress".to_owned());
+            ops.push(record);
+        }
+        let app = stateful_holding_app(service, &[]);
+        let text = draw(&app, 40, 12);
+        assert!(text.contains("needs inspection; no auto action"), "{text}");
+        assert!(text.contains("op-rec"), "{text}");
+    }
+
+    #[test]
+    fn purge_failure_reason_mapping_is_specific() {
+        assert!(
+            super::plain_purge_failure(
+                "not attempted because the holding list could not be updated after another removal"
+            )
+            .starts_with("not attempted")
+        );
+        assert!(
+            super::plain_purge_failure(
+                "nothing was deleted, but the holding record could not be restored and needs recovery inspection: disk full"
+            )
+            .contains("holding record needs recovery")
+        );
+        assert!(
+            super::plain_purge_failure("cannot measure the stored item before deletion: x")
+                .contains("left untouched")
+        );
+    }
+
+    #[test]
+    fn plain_purge_error_explains_metadata_permission_blocks() {
+        let message = "LOCK_ERROR: mutation lock /tmp/q/.lock metadata refused: permissions 0644 allow group/other access";
+        let text = super::plain_purge_error(message);
+        assert!(text.contains("ownership or permission problem"), "{text}");
+        assert!(text.contains("Nothing was changed"), "{text}");
+        assert!(text.contains("cleanforge quarantine permissions"), "{text}");
+        assert!(
+            text.contains("will not change permissions automatically"),
+            "{text}"
+        );
     }
 }

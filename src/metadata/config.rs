@@ -127,7 +127,7 @@ pub enum ConfigError {
 }
 
 /// Root configuration document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Schema version of this document.
@@ -138,6 +138,8 @@ pub struct Config {
     pub discovery: DiscoveryConfig,
     /// Logging settings.
     pub logging: LoggingConfig,
+    /// AI investigation preferences (no secrets: the key is never here).
+    pub ai: crate::agent::config::AiSettings,
 }
 
 impl Default for Config {
@@ -147,6 +149,7 @@ impl Default for Config {
             scan: ScanConfig::default(),
             discovery: DiscoveryConfig::default(),
             logging: LoggingConfig::default(),
+            ai: crate::agent::config::AiSettings::default(),
         }
     }
 }

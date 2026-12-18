@@ -485,6 +485,10 @@ fn metadata_capacity_exhaustion_blocks_execution_and_preserves_the_manifest() {
             created_at_unix_ms: 1,
             updated_at_unix_ms: 1,
             recovery_from: None,
+            purge_started: false,
+            mount_id: None,
+            birth_time_secs: None,
+            birth_time_nanos: None,
             state: OperationState::Quarantined,
             message: None,
         });
@@ -510,6 +514,10 @@ fn metadata_capacity_exhaustion_blocks_execution_and_preserves_the_manifest() {
         created_at_unix_ms: 1,
         updated_at_unix_ms: 1,
         recovery_from: None,
+        purge_started: false,
+        mount_id: None,
+        birth_time_secs: None,
+        birth_time_nanos: None,
         state: OperationState::Prepared,
         message: None,
     };
@@ -558,6 +566,10 @@ fn recovery_reconciles_an_interrupted_move_and_keeps_orphans() {
         created_at_unix_ms: 1,
         updated_at_unix_ms: 1,
         recovery_from: None,
+        purge_started: false,
+        mount_id: None,
+        birth_time_secs: None,
+        birth_time_nanos: None,
         state: OperationState::Prepared,
         message: None,
     };
@@ -572,10 +584,30 @@ fn recovery_reconciles_an_interrupted_move_and_keeps_orphans() {
     let orphan = layout.payload_root.join("op-orphan");
     std::fs::create_dir_all(&orphan).expect("orphan");
 
-    let report = manager::recover(&layout, 5_000, &|_| None).expect("recover");
+    let inspection = manager::recover(&layout, 5_000, &|_| None).expect("inspect");
+    assert!(!inspection.changed, "inspection is read-only");
+    assert_eq!(inspection.reconciled.len(), 0);
+    assert_eq!(inspection.orphans, vec![orphan.clone()]);
+    let entry = inspection
+        .unresolved
+        .iter()
+        .find(|entry| entry.operation_id == operation_id)
+        .expect("inspection reports interrupted move");
+    assert!(entry.explicit_reconciliation_available);
+    assert_eq!(
+        harness.manifest().find(operation_id).expect("record").state,
+        OperationState::Prepared
+    );
+    let report = manager::reconcile_recovery(
+        &layout,
+        operation_id,
+        &entry.snapshot_fingerprint,
+        5_001,
+        &|_| None,
+    )
+    .expect("explicit reconciliation");
     assert_eq!(report.reconciled.len(), 1);
     assert_eq!(report.reconciled[0].to, OperationState::Quarantined);
-    assert_eq!(report.orphans, vec![orphan.clone()]);
     assert!(orphan.exists(), "orphans are never deleted");
     assert_eq!(
         harness.manifest().find(operation_id).expect("record").state,
@@ -612,6 +644,10 @@ fn recovery_marks_an_unmoved_operation_failed() {
             created_at_unix_ms: 1,
             updated_at_unix_ms: 1,
             recovery_from: None,
+            purge_started: false,
+            mount_id: None,
+            birth_time_secs: None,
+            birth_time_nanos: None,
             state: OperationState::Prepared,
             message: None,
         }],
@@ -619,7 +655,26 @@ fn recovery_marks_an_unmoved_operation_failed() {
     .expect("reserve");
     std::fs::create_dir_all(layout.operation_dir(operation_id)).expect("op dir");
 
-    let report = manager::recover(&layout, 5_000, &|_| None).expect("recover");
+    let inspection = manager::recover(&layout, 5_000, &|_| None).expect("inspect");
+    assert!(!inspection.changed);
+    let entry = inspection
+        .unresolved
+        .iter()
+        .find(|entry| entry.operation_id == operation_id)
+        .expect("inspection entry");
+    assert!(entry.explicit_reconciliation_available);
+    assert!(
+        layout.operation_dir(operation_id).exists(),
+        "inspection removes nothing"
+    );
+    let report = manager::reconcile_recovery(
+        &layout,
+        operation_id,
+        &entry.snapshot_fingerprint,
+        5_001,
+        &|_| None,
+    )
+    .expect("explicit reconciliation");
     assert_eq!(report.reconciled[0].to, OperationState::Failed);
     assert!(cache.exists());
     assert!(!layout.operation_dir(operation_id).exists());
@@ -845,5 +900,150 @@ fn state_transitions_are_recorded_in_order() {
     assert_eq!(
         state_transitions(&harness.manifest()),
         vec![OperationState::Quarantined]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P16: executor-time drift diagnostics and zero-move accounting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stable_directory_quarantines_with_matching_plan_and_executor_fingerprints() {
+    let harness = Harness::new();
+    let cache = harness.make_cache(".npm", 100);
+    let plan = harness.plan(&[Harness::candidate(
+        &cache,
+        CleanupEligibility::PlanningEligible,
+    )]);
+    let report = harness.execute(&plan);
+    assert_eq!(report.quarantined(), 1);
+    assert!(report.quarantined_apparent_bytes >= 100);
+    let outcome = &report.operations[0];
+    assert!(outcome.detail.renamed);
+    assert_eq!(
+        outcome.detail.planned_bytes,
+        plan.candidates[0].apparent_size
+    );
+    assert_eq!(
+        outcome.detail.plan_fingerprint, outcome.detail.executor_fingerprint,
+        "plan-time fingerprint is the executor authority"
+    );
+    assert!(!cache.exists(), "stable candidate moved to quarantine");
+}
+
+#[test]
+fn executor_rejects_a_directory_changed_after_planning_with_precise_diagnostics() {
+    let harness = Harness::new();
+    let cache = harness.make_cache(".npm", 100);
+    let plan = harness.plan(&[Harness::candidate(
+        &cache,
+        CleanupEligibility::PlanningEligible,
+    )]);
+    // The tree changes between confirmation and execution.
+    std::fs::write(cache.join("_cacache/new"), b"changed after planning").expect("write");
+
+    let report = harness.execute(&plan);
+    assert_eq!(report.quarantined(), 0);
+    assert_eq!(report.quarantined_apparent_bytes, 0);
+    assert!(cache.exists(), "changed tree must not move");
+    // The reservation made before the safety check is closed as failed so
+    // recovery does not treat an ordinary skip as interrupted work.
+    assert!(
+        harness
+            .manifest()
+            .operations
+            .iter()
+            .all(|operation| operation.state == OperationState::Failed)
+    );
+    let outcome = &report.operations[0];
+    match &outcome.status {
+        cleanforge::executor::OperationStatus::Skipped { reason } => {
+            assert_eq!(reason, "directory contents changed since planning");
+        }
+        other => panic!("expected skip, got {other:?}"),
+    }
+    assert!(!outcome.detail.renamed);
+    assert_eq!(
+        outcome.detail.reason_code.as_deref(),
+        Some("fingerprint_changed")
+    );
+    assert!(outcome.detail.planned_bytes > 0);
+    let planned = outcome.detail.plan_fingerprint.as_deref().expect("plan fp");
+    let executed = outcome
+        .detail
+        .executor_fingerprint
+        .as_deref()
+        .expect("executor fp");
+    assert_ne!(planned, executed, "both fingerprints are recorded");
+}
+
+#[test]
+fn partial_success_quarantines_only_the_unchanged_items() {
+    let harness = Harness::new();
+    let stable = harness.make_cache(".npm", 100);
+    let drifting = harness.make_cache(".cache", 100);
+    let plan = harness.plan(&[
+        Harness::candidate(&stable, CleanupEligibility::PlanningEligible),
+        Harness::candidate(&drifting, CleanupEligibility::PlanningEligible),
+    ]);
+    std::fs::write(drifting.join("_cacache/new"), b"changed").expect("write");
+
+    let report = harness.execute(&plan);
+    assert_eq!(report.quarantined(), 1);
+    assert!(report.quarantined_apparent_bytes >= 100);
+    let skipped = report
+        .operations
+        .iter()
+        .filter(|outcome| {
+            matches!(
+                outcome.status,
+                cleanforge::executor::OperationStatus::Skipped { .. }
+            )
+        })
+        .count();
+    assert_eq!(skipped, 1);
+    assert!(!stable.exists());
+    assert!(drifting.exists());
+}
+
+#[test]
+fn a_volatile_tree_is_excluded_at_planning_instead_of_promised() {
+    let harness = Harness::new();
+    let cache = harness.make_cache(".cache", 100);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&stop);
+    let writer_path = cache.join("_cacache/churn");
+    let writer = std::thread::spawn(move || {
+        let mut index = 0_u64;
+        while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = std::fs::write(&writer_path, format!("{index}"));
+            index = index.wrapping_add(1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    // Pretend discovery saw an older, smaller tree so the planner's
+    // stability re-measurement runs.
+    let mut candidate = Harness::candidate(&cache, CleanupEligibility::PlanningEligible);
+    candidate.apparent_size = 10;
+    let build = build_plan(
+        &harness.root(),
+        harness.paths.root(),
+        platform::current().as_ref(),
+        &NoopSink,
+        &[candidate],
+        None,
+        1_000,
+        "plan-volatile".to_owned(),
+    )
+    .expect("plan build");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = writer.join();
+    assert!(build.plan.is_none(), "volatile tree must not be planned");
+    assert_eq!(
+        build.excluded[0].reason.as_str(),
+        "volatile",
+        "{:?}",
+        build.excluded[0].reason
     );
 }

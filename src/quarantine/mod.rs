@@ -8,19 +8,47 @@
 //! The manifest is the source of truth. Every payload is recorded before it is
 //! moved, and a payload that cannot be recorded must not be moved.
 
+pub mod audit;
 pub mod lock;
 pub mod manager;
 pub mod manifest;
+pub mod metadata_guard;
+pub mod reservation;
+pub mod reservation_retention;
 
 use std::path::{Path, PathBuf};
 
+pub use audit::{
+    AuditCounts, MissingPayloadAudit, PayloadAuditReport, PayloadClassification,
+    PayloadDirectoryAudit, audit_payloads,
+};
 pub use lock::QuarantineLock;
 pub use manager::{
-    Reconciliation, RecoveryReport, RestoreOutcome, Unresolved, inspect, list, load_manifest,
-    mark_failed, mark_quarantined, mark_recovery_required, recover, reserve, restore,
+    PurgeApproval, PurgeFailure, PurgeOutcome, PurgeReconciliation, PurgeSnapshot, Reconciliation,
+    RecoveryReport, RecoverySnapshot, RestoreOutcome, Unresolved, approve_purge, inspect, list,
+    load_manifest, mark_failed, mark_quarantined, mark_recovery_required, purge, purge_approved,
+    reconcile_recovery, recover, reserve, restore, snapshot_operation,
 };
 pub use manifest::{
     MANIFEST_SCHEMA_VERSION, MAX_OPERATIONS, Manifest, OperationRecord, OperationState, SourceKind,
+};
+pub use metadata_guard::{
+    METADATA_SECURITY_BOUNDARY, MetadataPermissionCheck, MetadataPermissionReport,
+    inspect_metadata_permissions,
+};
+pub use reservation::{
+    Reservation, ReservationApproval, ReservationCheck, ReservationOperation, ReservationState,
+    ReservationType, check_mutation, current_session_id, list_reservations, release_reservation,
+    release_reservation_for_session, request_reservation_recovery, reserve_operations,
+    reserve_operations_for_session, resolve_reservation_recovery,
+};
+pub use reservation_retention::{
+    RESERVATION_ARCHIVE_MAX_BYTES, RESERVATION_ARCHIVE_MAX_ENTRIES,
+    RESERVATION_INTEGRITY_MECHANISM, RESERVATION_RETENTION_POLICY, ReservationArchiveEntry,
+    ReservationCompactionOutcome, ReservationCompactionPlan, ReservationLedgerReport,
+    ReservationMetadataStatus, ReservationPlatformStatus, ReservationRetentionPolicy,
+    ReservationSummary, apply_reservation_compaction, inspect_reservation_ledger,
+    preview_reservation_compaction, reservation_archive_summary,
 };
 
 /// Filesystem layout owned by quarantine.
@@ -156,6 +184,10 @@ pub enum QuarantineError {
     #[error("operation `{0}` was not found")]
     NotFound(String),
 
+    /// The requested operation was rejected before any filesystem change.
+    #[error("rejected: {0}")]
+    Rejected(String),
+
     /// The operation is in a state that does not allow the requested action.
     #[error("operation `{id}` is `{state}` and cannot be {action}")]
     InvalidState {
@@ -184,6 +216,27 @@ pub enum QuarantineError {
         /// Why recovery is required.
         reason: String,
     },
+
+    /// Another live process or session owns the quarantine mutation lock.
+    #[error("BUSY: {0}")]
+    Busy(String),
+
+    /// The mutation lock or its directory/file could not be established.
+    #[error("LOCK_ERROR: {0}")]
+    LockError(String),
+
+    /// Explicit approval, snapshot or allowlist does not match current state.
+    #[error("CONFLICT: {0}")]
+    ApprovalConflict(String),
+
+    /// An active operation reservation owned by another session/type blocks
+    /// this mutation.
+    #[error("RESERVATION_CONFLICT: {0}")]
+    ReservationConflict(String),
+
+    /// Reservation ledger unreadable/corrupt/inconsistent; fail closed.
+    #[error("RESERVATION_ERROR: {0}")]
+    ReservationError(String),
 
     /// The host does not support the operation.
     #[error("unsupported: {0}")]

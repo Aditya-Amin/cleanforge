@@ -199,6 +199,24 @@ impl DiscoveryState {
         self.report.as_ref()
     }
 
+    /// Register additional validated candidates (e.g. Rust-verified AI
+    /// findings) into the current report, keeping summary counts honest.
+    pub fn register_candidates(&mut self, candidates: Vec<crate::core::candidate::Candidate>) {
+        if candidates.is_empty() {
+            return;
+        }
+        let added = u64::try_from(candidates.len()).unwrap_or(0);
+        let Some(report) = self.report.as_mut() else {
+            return;
+        };
+        report.summary.candidates = report.summary.candidates.saturating_add(added);
+        report.summary.review_required = report.summary.review_required.saturating_add(added);
+        report.candidates.extend(candidates);
+        report
+            .candidates
+            .sort_by_key(|candidate| std::cmp::Reverse(candidate.primary_size()));
+    }
+
     /// Live progress counters.
     #[must_use]
     pub fn progress(&self) -> &Arc<ScanProgress> {

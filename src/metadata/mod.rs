@@ -10,6 +10,7 @@
 //!
 //! It owns no deletion logic and never touches paths outside the metadata root.
 
+pub mod batch_audit;
 pub mod config;
 pub mod history;
 pub mod limits;

@@ -11,7 +11,7 @@ keywords = ["cleanup", "storage", "developer", "cli"]
 categories = ["command-line-utilities", "filesystem"]
 
 [features]
-default = []
+default = ["sqlite"]
 # Optional, Linux-only SQLite maintenance. Normal cleanup never requires it.
 sqlite = ["dep:rusqlite"]
 
@@ -36,6 +36,23 @@ ratatui = { version = "0.30.2", default-features = false, features = [
     "std",
 ] }
 crossterm = "0.29.0"
+
+# P7: the optional OpenRouter investigation agent. `ureq` is a blocking client
+# with no async runtime, which matches the thread + channel model the dashboard
+# already uses. `native-tls` selects the platform TLS stack (OpenSSL on Linux,
+# Schannel on Windows) so the Windows cross-check never needs a Rust TLS
+# build chain, and the agent adds no runtime of its own.
+# ureq 3 defaults `TlsProvider` to Rustls regardless of enabled features and
+# panics at connect time if that provider's feature is off, so with only
+# `native-tls` enabled the transport must explicitly select
+# `TlsProvider::NativeTls` (see `UreqTransport::new`). Enabling `rustls`
+# instead would add a second TLS provider and a C build chain for no benefit.
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls"] }
+
+# OS credential storage for the OpenRouter API key: Secret Service on Linux,
+# Credential Manager on Windows. The key lives only in the platform store and
+# is never written to a CleanForge file, a log, a trace or the UI.
+keyring = "4.2.0"
 
 # `statvfs` has no std equivalent. libc is already in the dependency graph and
 # is the maintained Rust binding to the platform C library.

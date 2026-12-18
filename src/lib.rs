@@ -16,6 +16,7 @@
 // loudly, and test code is not shipped.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod agent;
 pub mod app;
 pub mod banner;
 pub mod cli;

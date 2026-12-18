@@ -211,6 +211,16 @@ pub struct UnresolvedJson {
     pub state: &'static str,
     /// Explanation.
     pub reason: String,
+    /// What inspection established with certainty.
+    pub known: String,
+    /// What remains uncertain.
+    pub unknown: String,
+    /// Whether payload bytes may still exist and be recoverable by hand.
+    pub potentially_recoverable: bool,
+    /// Whether explicit snapshot-bound reconciliation is available.
+    pub explicit_reconciliation_available: bool,
+    /// Fingerprint of the immutable operation snapshot at inspection time.
+    pub snapshot_fingerprint: String,
 }
 
 /// Recovery document.
@@ -224,6 +234,8 @@ pub struct RecoveryJson {
     pub unresolved: Vec<UnresolvedJson>,
     /// Payload directories without a record.
     pub orphans: Vec<String>,
+    /// Purge records explicitly finalized after verified absence.
+    pub purged: Vec<String>,
 }
 
 /// History document.
@@ -244,13 +256,13 @@ pub struct HistoryEntryJson {
     pub source: String,
     /// Items.
     pub items: u32,
-    /// Bytes deleted (always zero in P3).
+    /// Apparent bytes deleted (reported separately from quarantine bytes).
     pub bytes_deleted: u64,
     /// Apparent bytes quarantined (secondary/older records).
     pub bytes_quarantined: u64,
     /// Allocated bytes quarantined, when measured.
     pub bytes_quarantined_allocated: Option<u64>,
-    /// Measured recovered bytes (always zero in P3).
+    /// Measured free-space gain (zero for quarantine moves).
     pub bytes_recovered: u64,
     /// Failures.
     pub failures: u32,
@@ -472,6 +484,11 @@ pub fn recovery_json(report: &RecoveryReport) -> RecoveryJson {
                 operation_id: entry.operation_id.clone(),
                 state: entry.state.as_str(),
                 reason: entry.reason.clone(),
+                known: entry.known.clone(),
+                unknown: entry.unknown.clone(),
+                potentially_recoverable: entry.potentially_recoverable,
+                explicit_reconciliation_available: entry.explicit_reconciliation_available,
+                snapshot_fingerprint: entry.snapshot_fingerprint.clone(),
             })
             .collect(),
         orphans: report
@@ -479,6 +496,7 @@ pub fn recovery_json(report: &RecoveryReport) -> RecoveryJson {
             .iter()
             .map(|path| path.display().to_string())
             .collect(),
+        purged: report.purged.clone(),
     }
 }
 
@@ -799,7 +817,7 @@ pub fn format_restore(outcome: &RestoreOutcome) -> String {
 #[must_use]
 pub fn format_recovery(report: &RecoveryReport) -> String {
     let mut text = String::new();
-    let _ = writeln!(text, "CleanForge recover");
+    let _ = writeln!(text, "CleanForge recover (inspection is read-only)");
     let _ = writeln!(text, "  reconciled         {}", report.reconciled.len());
     for entry in &report.reconciled {
         let _ = writeln!(
@@ -810,9 +828,16 @@ pub fn format_recovery(report: &RecoveryReport) -> String {
             entry.to.as_str()
         );
     }
+    if !report.purged.is_empty() {
+        let _ = writeln!(text);
+        let _ = writeln!(text, "Explicitly finalized purge records");
+        for id in &report.purged {
+            let _ = writeln!(text, "  {id}");
+        }
+    }
     if !report.unresolved.is_empty() {
         let _ = writeln!(text);
-        let _ = writeln!(text, "Needs inspection");
+        let _ = writeln!(text, "Needs inspection (nothing changed automatically)");
         for entry in &report.unresolved {
             let _ = writeln!(
                 text,
@@ -821,6 +846,30 @@ pub fn format_recovery(report: &RecoveryReport) -> String {
                 entry.state.as_str(),
                 entry.reason
             );
+            let _ = writeln!(text, "    known: {}", entry.known);
+            let _ = writeln!(text, "    unknown: {}", entry.unknown);
+            let _ = writeln!(
+                text,
+                "    potentially recoverable: {}",
+                if entry.potentially_recoverable {
+                    "yes (stored bytes may remain)"
+                } else {
+                    "no (verified absent)"
+                }
+            );
+            if entry.explicit_reconciliation_available {
+                let _ = writeln!(
+                    text,
+                    "    explicit reconciliation: cleanforge recover --approve {} --snapshot {}",
+                    entry.operation_id, entry.snapshot_fingerprint
+                );
+            } else {
+                let _ = writeln!(
+                    text,
+                    "    explicit reconciliation: not available; manual inspection required"
+                );
+            }
+            let _ = writeln!(text, "    snapshot: {}", entry.snapshot_fingerprint);
         }
     }
     if !report.orphans.is_empty() {
@@ -865,7 +914,7 @@ pub fn format_history(history: &History) -> String {
     let _ = writeln!(text);
     let _ = writeln!(
         text,
-        "Quarantined bytes are not recovered bytes; recovered is always zero in P3."
+        "Quarantined bytes are not recovered bytes; recovered is only a measured free-space gain."
     );
     text
 }
@@ -968,6 +1017,7 @@ mod tests {
                         allocated_bytes: Some(10),
                         expected_bytes: 10,
                     },
+                    detail: crate::executor::OperationDetail::default(),
                 },
                 OperationOutcome {
                     candidate_id: "cf-2".to_owned(),
@@ -975,6 +1025,7 @@ mod tests {
                     status: OperationStatus::Skipped {
                         reason: "changed".to_owned(),
                     },
+                    detail: crate::executor::OperationDetail::default(),
                 },
             ],
             quarantined_apparent_bytes: 10,
@@ -1015,6 +1066,7 @@ mod tests {
             reconciled: Vec::new(),
             unresolved: Vec::new(),
             orphans: vec![PathBuf::from("/orphan")],
+            purged: Vec::new(),
         };
         assert_eq!(recovery_json(&recovery).orphans.len(), 1);
     }

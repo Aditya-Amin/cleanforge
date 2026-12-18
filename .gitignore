@@ -8,3 +8,30 @@
 *.msi
 *.wixpdb
 *.tmp
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+
+# Private keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+
+# Local databases and runtime state
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# Logs and local backups
+*.log
+*.log.*
+*.bak

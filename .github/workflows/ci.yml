@@ -46,8 +46,46 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Record native Windows runtime environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Write-Host "=== Windows environment ==="
+          (Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture | Format-List | Out-String) | Write-Host
+          $PSVersionTable | Format-List | Out-String | Write-Host
+          rustc --version --verbose
+          cargo --version
+          Get-Volume -DriveLetter C | Format-List DriveLetter,FileSystem,Size,SizeRemaining | Out-String | Write-Host
       - run: cargo clippy --locked --all-targets --all-features
       - run: cargo test --locked --all-targets
+      - name: P26.3 native Windows locking and reservation suites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --locked --test p262_windows_runtime -- --test-threads=1 --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --test p263_windows_native -- --test-threads=1 --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --test p261_reservations -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --lib quarantine::reservation::p261_crash_tests -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: P26.3 repeated native Windows concurrency verification
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          for ($i = 1; $i -le 10; $i++) {
+            cargo test --locked --test p262_windows_runtime windows_concurrent_overlapping_reservation_has_one_winner -- --test-threads=1 --exact
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo test --locked --test p261_reservations cross_process_overlapping_reservation_is_blocked_and_concurrent_race_has_one_winner -- --test-threads=1 --exact
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Native Windows permission diagnostic smoke
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo run --locked --quiet -- quarantine permissions --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Runtime smoke test
         shell: pwsh
         run: |

@@ -4,12 +4,17 @@
 //! keys. Scanning always runs through the shared controller and scanner, on a
 //! worker thread, so the event loop never blocks.
 
+pub mod agent;
+pub mod agent_ui;
 pub mod app;
 pub mod bars;
 pub mod cleanup;
 pub mod cleanup_summary;
+pub mod components;
 pub mod discovery;
 pub mod guided;
+#[cfg(all(target_os = "linux", feature = "sqlite"))]
+pub mod opencode;
 pub mod progress;
 pub mod sqlite;
 pub mod ui;
@@ -38,6 +43,10 @@ pub use cleanup::{
 pub use discovery::{
     DiscoveryService, DiscoverySession, DiscoverySort, DiscoveryState, ThreadedDiscoveryService,
     UnavailableDiscovery,
+};
+#[cfg(all(target_os = "linux", feature = "sqlite"))]
+pub use opencode::{
+    ControllerOpenCodeService, OpenCodeService, OpenCodeState, UnavailableOpenCode,
 };
 pub use progress::{ScanPhase, ScanProgress};
 pub use sqlite::SqliteState;
@@ -108,12 +117,28 @@ fn run_mode(context: Arc<AppContext>, advanced: bool) -> io::Result<()> {
         SqliteState::resolve_database(&context),
         context.paths().clone(),
     );
+    #[cfg(all(target_os = "linux", feature = "sqlite"))]
+    let opencode = OpenCodeState::new(
+        Arc::new(ControllerOpenCodeService::new(Arc::clone(&context))),
+        context.paths().root().join("sqlite-backups"),
+    );
 
+    let ai_settings = context.config().ai.clone();
+    let metadata_paths = context.paths().clone();
     let service = ThreadedScanService::new(context);
     let mut app = App::new(Box::new(service), volumes, default_request)
         .with_discovery(discovery)
         .with_cleanup(plan, quarantine)
-        .with_sqlite(sqlite);
+        .with_sqlite(sqlite)
+        .with_ai(
+            Box::new(agent::ThreadedAgentService::new()),
+            metadata_paths,
+            ai_settings,
+        );
+    #[cfg(all(target_os = "linux", feature = "sqlite"))]
+    {
+        app = app.with_opencode(opencode);
+    }
     if advanced {
         app.enter_advanced();
     } else {
@@ -137,7 +162,14 @@ fn run_mode(context: Arc<AppContext>, advanced: bool) -> io::Result<()> {
             return Err(error);
         }
     };
+    // A main-thread panic must restore the terminal before reporting, or
+    // its dump lands inside the alternate screen and leaves raw mode on.
+    // Worker-thread panics are contained (catch_unwind / channel
+    // disconnects) and surfaced as typed errors, so the hook stays silent
+    // for them instead of spraying stderr across the TUI.
+    let original_hook = install_panic_hook();
     let outcome = event_loop(&mut terminal, &mut app);
+    std::panic::set_hook(original_hook);
 
     // Restore the terminal even if the loop failed.
     let _ = disable_raw_mode();
@@ -178,5 +210,55 @@ where
         if app.should_quit() {
             return Ok(());
         }
+    }
+}
+
+/// Whether a panic on a thread with this name should trigger terminal
+/// restoration plus the default report.
+///
+/// Only the main thread owns the terminal lifecycle. Every worker the
+/// dashboard spawns is either named `cleanforge-*` or unnamed, and each
+/// such thread's failure surfaces through a channel disconnect or a
+/// `catch_unwind` guard instead of a stderr dump.
+fn should_restore_terminal(thread_name: Option<&str>) -> bool {
+    thread_name == Some("main")
+}
+
+/// Leave raw mode and the alternate screen, best effort.
+///
+/// Called from the panic hook (where panicking again would be worse) and
+/// safe to repeat.
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+}
+
+/// Install the dashboard panic hook, returning the previous hook so the
+/// caller can reinstall it on exit.
+fn install_panic_hook() -> Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync> {
+    use std::sync::Arc;
+    let original = Arc::new(std::panic::take_hook());
+    let shared = Arc::clone(&original);
+    std::panic::set_hook(Box::new(move |info| {
+        if should_restore_terminal(std::thread::current().name()) {
+            restore_terminal();
+            shared(info);
+        }
+    }));
+    Box::new(move |info| original(info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_restore_terminal;
+
+    #[test]
+    fn only_the_main_thread_restores_the_terminal() {
+        assert!(should_restore_terminal(Some("main")));
+        assert!(!should_restore_terminal(Some("cleanforge-ai-test")));
+        assert!(!should_restore_terminal(Some("cleanforge-agent")));
+        assert!(!should_restore_terminal(Some("cleanforge-provider")));
+        assert!(!should_restore_terminal(Some("cleanforge-tool-fs_stat")));
+        assert!(!should_restore_terminal(None));
     }
 }

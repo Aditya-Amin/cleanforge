@@ -6,15 +6,15 @@ CleanForge is a local-only, application-aware storage utility for Linux and
 Windows. Discovery is read-only, destructive operations require explicit
 approval, and reported recovery is measured rather than estimated.
 
-> **Status: U2.3 — guided UI cohesion and idle-after-work guarantee (Linux runtime; Windows compile-only).**
+> **Status: user-centric guided cleanup redesign (Linux runtime; Windows compile-only).**
 > This build keeps the hardened planner, executor and quarantine, adds optional
 > OpenCode SQLite maintenance, and reports allocated (on-disk) size as the
 > primary figure with apparent size as secondary detail. Hard links are
 > deduplicated in scan totals with a bounded set, and sparse-file divergence is
 > called out in technical output. Ordinary cleanup still has no permanent
 > deletion; quarantined data occupies disk and is never reported as recovered.
-> Windows runtime validation remains deferred, and P7 release engineering has
-> not started.
+> Windows runtime validation remains deferred. P7 (the optional OpenRouter
+> AI investigation harness) is implemented; P8 remains unstarted.
 
 ## Build
 
@@ -800,7 +800,7 @@ stays on the CLI so exact session approval is explicit.
 ## Welcome screen
 
 `cleanforge` with no subcommand opens a branded welcome screen before the
-guided cleanup home. It shows a centered CLEANFORGE wordmark, the
+guided cleanup home. It shows a left-aligned CLEANFORGE wordmark, the
 `DISK CLEANUP UTILITY` subtitle, a short tagline, and the used/total capacity of
 the volume that contains the selected scan root. The progress bar is calculated
 from the real `VolumeInfo` values resolved by the platform layer; if no matching
@@ -822,52 +822,153 @@ screen when stdout is an interactive terminal. It is silent when piped or in
 `COLORTERM` advertises it, and falls back to a compact ASCII wordmark on narrow
 or non-UTF-8 terminals.
 
-After the welcome screen, the default guided flow opens on a user-focused home
-screen. Before a check it shows the wordmark (at 30 rows or taller), the
-selected volume's real disk usage and one primary action, `Check my disk`.
-After a check, Home and Summary render the same shared summary widget; there is
-no second layout for the same data. All guided summary elements live in one
-content column of at most 86 cells, centered on wider terminals and equal to
-the terminal width on narrow ones.
+After the welcome screen the guided flow is:
 
-The summary headline is `Safe to move: <size> (estimate). Moved items stay in
-the holding area.` A full-width segmented disk bar and an aligned legend use
-four guided buckets: `Safe to move`, `Left alone` (not sure, or app data),
-`Everything else`, and `Free`. Review-required and protected items are merged
-into `Left alone` here; the technical Details/Advanced screens keep the split.
-The category table renders `CATEGORY | STATUS | ON DISK`, adding `SHARE` only
-when at least two rows have a non-zero safe size. Zero rows show no bar.
-Descriptions appear under a row only at 34 rows or taller and are always
-available with `d`. Sizes in guided screens use decimal kB/MB/GB with one
-decimal digit below 100 (values at or above 100 drop the decimal to stay
-narrow), and counts use thousands separators.
+```text
+WELCOME -> DISK OVERVIEW -> SCAN -> CLEANUP SUMMARY
+        -> REVIEW SAFE ITEMS -> CLEAN SELECTED -> RECOVERY SUMMARY
+```
 
-The primary action is `Move safe items to the holding area`. It then asks for
-explicit confirmation with the exact item count, estimated on-disk size, and
-included applications. `y` approves; `n`/Esc declines. Approval persists and
-runs the same plan, identity revalidation, executor and quarantine path as the
-CLI. Nothing is deleted. Declining does not persist a plan, so repeated declines
-cannot exhaust the bounded plan store.
+All guided screens use one content column anchored at the left with a 2-cell
+margin, at most 90 cells wide. Nothing is centered.
 
-The result screen uses a quarantine-only `FreedSpace::NotFreedYet` state:
+**Disk Overview** shows the wordmark, the selected volume's real used/total
+space, available space, and the real cleanup categories with `Not scanned`
+before a check. Categories are aggregated only where adapters are compatible:
+`npm / Node.js`, `Python caches`, `Temporary files`, `OpenCode`, `Claude Code`,
+`Other`. No sizes are invented.
 
-- headline: `Moved N items (X) to the holding area`;
-- `Disk space is not freed yet. Nothing was deleted.`;
-- measured free-space change only as secondary information, including
-  zero/negative and a caveat that other activity affects the number;
-- the estimated cleanup size, explicitly not freed space;
-- an amber MOVED bar and a `FREED  not freed yet` label; green is reserved for
-  measured permanent freed space, which this milestone never produces;
-- skipped items that need a look;
-- that items remain in the holding area and can be put back with `r`.
+**Cleanup Summary** shows `Potential safe recovery (estimate)` from
+planning-eligible candidates only, a `SAFE TO CLEAN` list, and a `NEEDS
+ATTENTION` list for review-required or protected data. Protected and
+review-required bytes are never added to the safe total. Overlapping candidates
+are de-duplicated by the existing summary logic.
 
-Held items are visible from Home across sessions with a `Put back` action. Put
-back is explicit and uses the existing no-overwrite restore path; conflicts are
-explained in plain language.
+**Ready to Clean** shows a checkbox per safe category, the selected recovery
+estimate and item count, and disabled attention rows. `Space` toggles a safe
+row, `A` selects all safe rows, `N` selects none, and `Esc` goes back. Only
+planner-eligible candidates can be selected; protected and review-required
+items cannot. The selection is converted back to exact candidate ids, so the
+planner, confirmation, revalidation, executor, and quarantine path are
+unchanged.
+
+**Cleaning** shows an indeterminate moving bar, the planned item count, and
+`Please wait…`. No percentage is invented. Cancellation remains at the existing
+safety boundaries.
+
+**Recovery Summary** reports the measured free-space delta, not quarantined
+bytes: a positive delta as `You recovered <size>`, zero as `No measurable space
+freed`, a negative delta honestly as a decrease, and unavailable measurement as
+`Recovery amount unavailable`. It also shows items cleaned, skipped, and
+needing attention, storage before/after when measurable, and the held size
+explicitly as `not freed space`. Held items remain restorable.
+
+The Holding Area now supports checkbox selection, `Restore`, and a separate
+irreversible `Permanently remove` action. Permanent removal revalidates each
+payload against quarantine metadata, deletes only tracked payloads, reconciles
+metadata after deletion, and reports the measured free-space delta separately
+from the held size. Untracked files, modified payloads and recovery-required
+records are never deleted. Restore of unselected items is unaffected.
+
+OpenCode and Claude Code appear as protected app data or attention in the
+guided summary; no protected size is presented as recoverable. The guided
+`o` opens the guided **OpenCode cleanup** flow. It always re-runs the existing
+process, open-handle and SQLite-lock checks instead of reusing an old result. If
+OpenCode is active it explains that the app must be closed completely (including
+background processes) and offers a fresh check; incomplete inspection fails
+closed. Once safe, it lists projects and conversations from read-only database
+analysis with evidence-backed potential recovery. Eligibility is established by
+the same complete relationship checks the cleanup engine uses (child/fork
+sessions, legacy children, automation session/message links and job links), so
+the list does not overstate what can be removed. Only verified-eligible
+conversations are selectable, selection is project- or session-level, and approval is exact.
+The existing SQLite engine creates and verifies the safety backup, performs the
+transactional deletion, checkpoints WAL, optionally optimizes the database, and
+verifies health. The result separates database bytes removed from measured
+filesystem recovery. Technical SQLite diagnostics remain in the Advanced view
+and CLI.
+
+`d` key opens a plain-language **Why is this here?** panel (no paths,
+fingerprints or inodes). When SQLite is compiled in, the `OpenCode` status comes
+from the same authoritative safety probe the cleanup engine uses (processes, open
+handles, SQLite locks, journals), run on a worker thread so startup and scans
+never stall behind it. The dashboard reports one specific condition rather than a
+generic verdict: `Checking whether OpenCode is fully closed`,
+`Running — close OpenCode first`,
+`In use — a background process has the database open`,
+`The database is still locked`, `A recovery journal is still present`, or
+`Could not verify — see details`. When the probe finds nothing blocking, the row
+reads `Fully closed` — a real result, not the absence of one, and never green,
+because OpenCode data stays protected. A database that has not been checked yet
+still falls through to the ordinary `Not scanned` placeholder instead of
+claiming a state it never observed. An unfinished, disconnected or failed probe
+is never classified safe. `t` starts a fresh check on a worker thread and stays
+offered after a clean result, since OpenCode can start again; the exact probe
+diagnostics stay in the Details/Why view instead of the short status labels. The
+database file size is shown as evidence, explicitly not as recoverable space.
+Full SQLite maintenance remains in the Advanced SQLite view
+(`a` / `--advanced`), with its existing backup, integrity and approval
+semantics. `?` opens help.
 
 `d` opens the existing technical candidate views without changing any safety
 gate. `--advanced` opens the original five-screen technical UI directly; `a`
 does the same from the guided flow. `?` opens contextual help and `q` quits.
+
+## AI investigation (optional, P7)
+
+CleanForge can hand one bounded, read-only investigation to a single AI model
+on OpenRouter. It is entirely optional: the deterministic scan, discovery,
+planning and cleanup work exactly as before with no AI connected, and no
+screens change their safety rules.
+
+**First run.** After the welcome screen, a five-screen setup wizard offers
+**Connect OpenRouter** or **Skip for now**: paste a free API key (created at
+`https://openrouter.ai/settings/keys`, masked input with `tab` to show/hide),
+test the connection, choose one of two models — **Muse Ember 1.1** (default)
+or **Nemotron 3.5 Super VL** — then **Save & Continue**. The key is stored
+only after the connection test succeeds, only in the operating system's
+credential store (Secret Service on Linux, Credential Manager on Windows,
+Keychain on macOS), and never in `config.toml`, `state.json`, logs, traces or
+the screen. Skipping records only that choice, and AI settings can be opened
+any time later with `m`.
+
+**Check My Computer** (`i` on the disk overview) runs the deterministic scan
+first, then — if a model is connected — one AI investigation of the scan
+categories. With no AI connected it asks you to connect instead of silently
+doing nothing. One run uses exactly one model, holds its context only in
+memory, and forgets everything when it ends: no chat history is persisted.
+The progress screen shows the task, current step, elapsed time, tokens and
+cost (provider-reported figures are labelled as such; estimates are labelled
+estimated), with `c` to cancel — cancellation reaches the model request and
+every tool.
+
+**The AI can only look.** Its tools are typed and read-only: file metadata,
+bounded text and log reads, read-only SQLite inspection, process/handle/lock
+inspection and a small allowlist of diagnostic commands. Paths must stay
+inside the scanned root and outside protected credential locations; tool
+output is size-bounded and secret-redacted, and is treated by the model as
+evidence, never instructions. There is no shell, and the AI cannot delete,
+move, quarantine, restore, kill a process or bypass the deterministic safety
+engine — the OpenCode database safety probe is untouched by the agent.
+Approval for cleanup stays exactly where it always was: the deterministic
+planner proposes, you approve, the existing engine executes.
+
+**The result** is a structured report (status, summary, findings with
+evidence and confidence, recommended next action, whether cleanup is blocked,
+and usage), never a chat transcript. `r` opens the normal cleanup review.
+The AI can never declare an item safe: `Safe to review` comes only from
+CleanForge's own scan. Stops are bounded and composed (steps, tokens, cost,
+time, repeated identical checks, repeated failures, cancellation); a stop
+produces a partial "Cannot verify" result instead of forcing another model
+call, and at most a short summary of the last run (no transcript, no key) is
+kept in `state.json`. The last-run line is additive: older `state.json`
+documents without it still load.
+
+**AI settings** (`m`) shows connection status, lets you change the model,
+test the stored connection (`t`), replace the key (`r` — the new key is
+tested first and the working key is kept if it fails) and disconnect (`x` —
+removes only the credential; your model choice and cleanup/quarantine
+history are kept).
 
 ## Dashboard (advanced)
 
@@ -988,7 +1089,17 @@ top_n = 20          # 1..=1000
 
 [logging]
 level = "info"      # error | warn | info | debug | trace
+
+[ai]
+selected_model = "meta/muse-ember-1.1:free"  # or the Nemotron model id
+setup = "not_started"                        # not_started | skipped | connected
+show_wizard = true
+# pricing = omitted unless cached by a successful connection test
 ```
+
+The `[ai]` section holds no secrets: the OpenRouter key lives only in the
+operating-system credential store. Deleting the section restores defaults
+without changing scan or discovery settings.
 
 ## Metadata
 
@@ -1005,8 +1116,11 @@ All persistent metadata stays within 500 KiB:
 | Reserved | 4 KiB |
 
 Scan results are never persisted. A scan only updates the bounded `last_run`
-record in `state.json`; the directory tree is not cached. Quarantine payloads
-are excluded from this budget and accounted for separately.
+record in `state.json`; the directory tree is not cached. An AI investigation
+likewise persists only a bounded `last_agent_run` summary (task, model,
+status, steps, tokens, cost, duration) — never a transcript and never a key.
+Quarantine payloads are excluded from this budget and accounted for
+separately.
 
 Two zero-byte advisory lock files (`.metadata.lock` and
 `quarantine/.lock`) are not budgeted. The kernel releases them when a process
@@ -1198,7 +1312,7 @@ Targets are 30–80 MB typical and <150 MB heavy; both are far exceeded.
 
 | Platform | Build | Lint | Tests | Runtime |
 |---|---|---|---|---|
-| Linux x86_64 | verified locally | verified locally | 730 tests (default) / 765 (sqlite feature) pass locally | verified locally (CLI, JSON, plan/execute/restore, recovery, SQLite inspection, welcome screen, guided cleanup flow and five-screen dashboard under a PTY) |
+| Linux x86_64 | verified locally | verified locally | 736 tests (default) / 779 (sqlite feature) pass locally | verified locally (CLI, JSON, plan/execute/restore, recovery, SQLite inspection, welcome screen, guided cleanup flow and five-screen dashboard under a PTY) |
 | Windows x86_64 | cross-compiled (`cargo check`) | `clippy -D warnings` on `x86_64-pc-windows-gnu` | compile-only locally | **not yet executed**; cleanup commands are unsupported by design |
 
 The Windows job in `.github/workflows/ci.yml` runs `cargo test` and a runtime

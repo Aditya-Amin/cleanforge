@@ -5,26 +5,61 @@
 
 use std::path::Path;
 
-/// Format bytes with decimal units, matching common file managers.
+/// Format bytes with binary units, matching the disk card and the
+/// advanced formatter: `0 B`, `578 KiB`, `1.4 MiB`, `8.6 GiB`,
+/// `127.2 GiB`. KiB values >= 10 display as integers; larger units
+/// always carry one decimal. Integer arithmetic only.
 #[must_use]
-#[allow(clippy::cast_precision_loss)] // display precision only
 pub fn format_size(bytes: u64) -> String {
-    if bytes < 1_000 {
+    const KIB: u64 = 1024;
+    const MIB: u64 = KIB * 1024;
+    const GIB: u64 = MIB * 1024;
+    const TIB: u64 = GIB * 1024;
+    if bytes < KIB {
         return format!("{bytes} B");
     }
-    let (value, unit) = if bytes < 1_000_000 {
-        (bytes as f64 / 1_000.0, "kB")
-    } else if bytes < 1_000_000_000 {
-        (bytes as f64 / 1_000_000.0, "MB")
-    } else if bytes < 1_000_000_000_000 {
-        (bytes as f64 / 1_000_000_000.0, "GB")
+    let (unit, label): (u64, &str) = if bytes < MIB {
+        (KIB, "KiB")
+    } else if bytes < GIB {
+        (MIB, "MiB")
+    } else if bytes < TIB {
+        (GIB, "GiB")
     } else {
-        (bytes as f64 / 1_000_000_000_000.0, "TB")
+        (TIB, "TiB")
     };
-    if value >= 100.0 {
-        format!("{value:.0} {unit}")
+    let tenths = (u128::from(bytes) * 10 + u128::from(unit) / 2) / u128::from(unit);
+    if label == "KiB" && tenths >= 100 {
+        format!("{} KiB", tenths / 10)
     } else {
-        format!("{value:.1} {unit}")
+        format!("{}.{} {label}", tenths / 10, tenths % 10)
+    }
+}
+
+/// Compact token counts: `125`, `999`, `1K`, `1.3K`, `53.5K`, `200K`,
+/// `1.25M`. Rounding is exact integer arithmetic (half-up).
+#[must_use]
+pub fn format_tokens(count: u64) -> String {
+    if count < 1_000 {
+        return count.to_string();
+    }
+    if count < 1_000_000 {
+        let tenths = (count + 50) / 100;
+        if tenths.is_multiple_of(10) {
+            format!("{}K", tenths / 10)
+        } else {
+            format!("{}.{}K", tenths / 10, tenths % 10)
+        }
+    } else {
+        let hundredths = (count + 5_000) / 10_000;
+        let whole = hundredths / 100;
+        let fraction = hundredths % 100;
+        if fraction == 0 {
+            format!("{whole}M")
+        } else if fraction.is_multiple_of(10) {
+            format!("{whole}.{}M", fraction / 10)
+        } else {
+            format!("{whole}.{fraction:02}M")
+        }
     }
 }
 
@@ -139,7 +174,21 @@ pub const CLEANUP_INCOMPLETE: &str =
 #[must_use]
 pub fn plain_restore_error(message: &str) -> &'static str {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("conflict") || lower.contains("occupied") || lower.contains("exists") {
+    if lower.contains("permissions")
+        || lower.contains("owner uid")
+        || lower.contains("metadata refused")
+        || lower.contains("metadata directory")
+        || lower.contains("lock_error")
+    {
+        "CleanForge blocked this restore because quarantine metadata has an ownership or permission problem. Nothing was changed. Run `cleanforge quarantine permissions` to inspect; correct ownership/mode manually after review. CleanForge will not change permissions automatically."
+    } else if lower.contains("busy")
+        || lower.contains("lock_error")
+        || lower.contains("another cleanforge instance")
+    {
+        "CleanForge is busy in another session. The requested action was not executed and no data was changed by this request. Inspect current state or retry after the other session finishes."
+    } else if lower.contains("reservation") || lower.contains("reserved by") {
+        "Another session holds a durable reservation for this item. Nothing was changed. Inspect the reservation or request explicit recovery review; a new session cannot take it over automatically."
+    } else if lower.contains("conflict") || lower.contains("occupied") || lower.contains("exists") {
         "That item could not be put back because something already exists in its original place. Move it, then try again."
     } else {
         "That item could not be put back. Try again, or open details for technical information."
@@ -203,17 +252,36 @@ impl BarGlyphs {
 
 #[cfg(test)]
 mod tests {
-    use super::{BarGlyphs, format_count, format_size, friendly_location, guided_status, headline};
+    use super::{
+        BarGlyphs, format_count, format_size, format_tokens, friendly_location, guided_status,
+        headline,
+    };
     use std::path::Path;
 
     #[test]
-    fn sizes_use_decimal_units() {
+    fn sizes_use_binary_units() {
         assert_eq!(format_size(0), "0 B");
         assert_eq!(format_size(999), "999 B");
-        assert_eq!(format_size(1_500), "1.5 kB");
-        assert_eq!(format_size(37_800_000), "37.8 MB");
-        assert_eq!(format_size(137_000_000_000), "137 GB");
-        assert!(!format_size(1_048_576).contains("KiB"));
+        assert_eq!(format_size(1_500), "1.5 KiB");
+        assert_eq!(format_size(578 * 1024), "578 KiB");
+        assert_eq!(format_size(37_800_000), "36.0 MiB");
+        assert_eq!(format_size(137_000_000_000), "127.6 GiB");
+        assert_eq!(format_size(1_048_576), "1.0 MiB");
+    }
+
+    #[test]
+    fn token_counts_are_compact_and_exact_at_boundaries() {
+        assert_eq!(format_tokens(0), "0");
+        assert_eq!(format_tokens(125), "125");
+        assert_eq!(format_tokens(999), "999");
+        assert_eq!(format_tokens(1_000), "1K");
+        assert_eq!(format_tokens(1_250), "1.3K");
+        assert_eq!(format_tokens(53_493), "53.5K");
+        assert_eq!(format_tokens(200_000), "200K");
+        assert_eq!(format_tokens(999_999), "1000K");
+        assert_eq!(format_tokens(1_250_000), "1.25M");
+        assert_eq!(format_tokens(1_000_000), "1M");
+        assert_eq!(format_tokens(1_500_000), "1.5M");
     }
 
     #[test]
@@ -291,8 +359,17 @@ mod tests {
     fn headline_uses_one_decimal_below_hundred() {
         assert_eq!(
             headline(12_300_000),
-            "Safe to move: 12.3 MB (estimate). Moved items stay in the holding area."
+            "Safe to move: 11.7 MiB (estimate). Moved items stay in the holding area."
         );
-        assert_eq!(format_size(137_000_000_000), "137 GB");
+        assert_eq!(format_size(137_000_000_000), "127.6 GiB");
+    }
+
+    #[test]
+    fn restore_error_explains_metadata_permission_blocks_not_busy() {
+        let message = "metadata directory /tmp/q lacks owner access; permissions problem";
+        let text = super::plain_restore_error(message);
+        assert!(text.contains("ownership or permission problem"), "{text}");
+        assert!(text.contains("cleanforge quarantine permissions"), "{text}");
+        assert!(!text.contains("busy in another session"), "{text}");
     }
 }

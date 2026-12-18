@@ -215,6 +215,15 @@ pub trait Platform: Send + Sync + fmt::Debug {
         None
     }
 
+    /// File birth time `(seconds, nanoseconds)` for a path, when the
+    /// platform and filesystem report one reliably.
+    ///
+    /// This is optional defense-in-depth metadata. `None` means unsupported
+    /// or unavailable and must not be treated as a failed identity check.
+    fn birth_time(&self, _path: &std::path::Path) -> Option<(i64, i64)> {
+        None
+    }
+
     /// Soft limit on open file descriptors, when the platform exposes one.
     fn fd_limit(&self) -> Option<u64> {
         None

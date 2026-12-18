@@ -10,11 +10,30 @@
 //! * `~/.local/state/claude` — locks and runtime state.
 //!
 //! Only `~/.claude/cache` can become planning-eligible, and only when a
-//! complete audit verifies both the Claude Code changelog and a model catalog
-//! containing Claude model markers. The `~/.claude` root, installed versions
-//! and state root are always reported as protected. Sessions, project records,
-//! file history, snapshots, configuration, credentials, plugins and databases
-//! are never cleanup candidates.
+//! complete audit verifies both the Claude Code changelog and valid model
+//! catalog content. The `~/.claude` root, installed versions and state root
+//! are always reported as protected. Sessions, project records, file history,
+//! snapshots, configuration, credentials, plugins and databases are never
+//! cleanup candidates.
+//!
+//! Model catalog recognition is filename-gated **and** content-validated
+//! with bounded reads (complete regular files only; malformed, oversized,
+//! symlinked, unreadable, mixed or unknown entries remain unknown/review):
+//!
+//! * `published-floor.json` — JSON object with numeric `version >= 1` and a
+//!   `sources` object; metadata only, not strong catalog evidence by itself.
+//! * `*-cc.json` — complete valid JSON containing `"surface":"cc"` or a
+//!   `claude-*` model under `"models"`; contributes strong catalog evidence.
+//! * `published-<32 hex>.json` — complete valid JSON hosted Claude catalog
+//!   snapshot with numeric `version >= 1`, numeric `fetchedAt`/`staleAt`
+//!   (`staleAt >= fetchedAt`), non-empty `etag`, `source == "hosted"`, and
+//!   non-empty plausible base64 `documentBytes`; contributes strong catalog
+//!   evidence.
+//!
+//! Recognition is evidence only, never authorization: a planning-eligible
+//! candidate still requires explicit owner selection, plan approval,
+//! quarantine confirmation and purge confirmation. CleanForge never purges
+//! automatically.
 //!
 //! The complete cache audit computes the canonical planner fingerprint during
 //! the same traversal. The planner requires an exact match before planning.
@@ -36,9 +55,13 @@ use crate::scanner::EntryKind;
 /// Maximum changelog prefix read for Claude Code evidence.
 const MAX_CHANGELOG_PREFIX_BYTES: u64 = 8 * 1024;
 /// Maximum model-catalog prefix read for Claude markers.
-const MAX_CATALOG_PREFIX_BYTES: u64 = 8 * 1024;
 /// Maximum catalog files inspected for strong evidence.
 const MAX_CATALOG_READS: usize = 4;
+/// Maximum bytes parsed for a model catalog file. Files larger than this
+/// are left unrecognized and require review rather than being sampled.
+const MAX_CATALOG_FILE_BYTES: u64 = 1024 * 1024;
+/// Maximum bytes parsed for the compact published-floor metadata file.
+const MAX_FLOOR_FILE_BYTES: u64 = 64 * 1024;
 /// Maximum depth of the complete cache audit.
 const MAX_AUDIT_DEPTH: usize = 6;
 /// Maximum names retained as evidence per audit category.
@@ -370,22 +393,125 @@ fn changelog_is_strong(path: &Path) -> bool {
     lower.contains("claude code") && lower.contains("changelog")
 }
 
-fn catalog_is_strong(path: &Path) -> bool {
-    let Some(text) = read_prefix(path, MAX_CATALOG_PREFIX_BYTES) else {
+/// Read a complete regular file only when it fits within `max_bytes`.
+///
+/// Uses the shared no-follow regular-file opener and rejects growth past the
+/// bound, so malformed/oversized catalog files are never sampled as if they
+/// were fully verified.
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let file = verify::open_regular(path)?;
+    let metadata = file.metadata().ok()?;
+    if metadata.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= max_bytes).then_some(bytes)
+}
+
+fn read_bounded_json(path: &Path, max_bytes: u64) -> Option<serde_json::Value> {
+    let bytes = read_bounded_bytes(path, max_bytes)?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn is_cc_catalog_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with("-cc.json") && lower.len() > "-cc.json".len()
+}
+
+fn is_published_floor_file(name: &str) -> bool {
+    name.eq_ignore_ascii_case("published-floor.json")
+}
+
+/// `published-<32 hexadecimal characters>.json` as written by the hosted
+/// Claude model-catalog cache. The filename is only a narrow gate; content
+/// validation below is mandatory.
+fn is_published_hash_catalog_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(hash) = lower
+        .strip_prefix("published-")
+        .and_then(|rest| rest.strip_suffix(".json"))
+    else {
         return false;
     };
-    let compact: String = text
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect();
+    hash.len() == 32 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Compact published-floor metadata: `{"version":N,"sources":{...}}`.
+fn floor_catalog_is_valid(path: &Path) -> bool {
+    let Some(serde_json::Value::Object(map)) = read_bounded_json(path, MAX_FLOOR_FILE_BYTES) else {
+        return false;
+    };
+    map.get("version")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|version| version >= 1)
+        && map.get("sources").is_some_and(serde_json::Value::is_object)
+}
+
+/// Local `*-cc.json` model catalog: valid complete JSON containing the
+/// Claude `surface: cc` marker or a `claude-*` model entry under `models`.
+fn cc_catalog_is_valid(path: &Path) -> bool {
+    let Some(value) = read_bounded_json(path, MAX_CATALOG_FILE_BYTES) else {
+        return false;
+    };
+    let Ok(compact) = serde_json::to_string(&value) else {
+        return false;
+    };
     compact.contains("\"surface\":\"cc\"")
         || (compact.contains("\"claude-") && compact.contains("\"models\""))
 }
 
-fn is_catalog_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == "published-floor.json"
-        || (lower.ends_with("-cc.json") && lower.len() > "-cc.json".len())
+fn is_plausible_base64(value: &str) -> bool {
+    if value.len() < 4 || !value.len().is_multiple_of(4) {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    if bytes[0] == b'=' {
+        return false;
+    }
+    let mut padding = 0_usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'=' {
+            padding += 1;
+            if padding > 2 || index < bytes.len().saturating_sub(2) {
+                return false;
+            }
+        } else if !byte.is_ascii_alphanumeric() && *byte != b'+' && *byte != b'/' {
+            return false;
+        }
+    }
+    true
+}
+
+/// Hosted published Claude model catalog cache:
+/// `{"version":2,"fetchedAt":...,"staleAt":...,"etag":"...",
+///   "source":"hosted","documentBytes":"<base64>",...}`.
+fn hosted_published_catalog_is_valid(path: &Path) -> bool {
+    let Some(serde_json::Value::Object(map)) = read_bounded_json(path, MAX_CATALOG_FILE_BYTES)
+    else {
+        return false;
+    };
+    let version_ok = map
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|version| version >= 1);
+    let fetched = map.get("fetchedAt").and_then(serde_json::Value::as_u64);
+    let stale = map.get("staleAt").and_then(serde_json::Value::as_u64);
+    let timestamps_ok = fetched
+        .zip(stale)
+        .is_some_and(|(fetched, stale)| stale >= fetched);
+    let etag_ok = map
+        .get("etag")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|etag| !etag.is_empty());
+    let source_ok = map.get("source").and_then(serde_json::Value::as_str) == Some("hosted");
+    let document_ok = map
+        .get("documentBytes")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(is_plausible_base64);
+    version_ok && timestamps_ok && etag_ok && source_ok && document_ok
 }
 
 fn is_claude_protected_name(name: &str) -> bool {
@@ -572,13 +698,51 @@ fn audit_cache(path: &Path) -> CacheAudit {
                         audit.changelog_strong = changelog_is_strong(&entry_path);
                         true
                     }
-                    (AuditContext::ModelCatalog, json) if is_catalog_file(json) => {
-                        audit.catalog_json_count = audit.catalog_json_count.saturating_add(1);
-                        if audit.catalog_reads < MAX_CATALOG_READS {
-                            audit.catalog_reads = audit.catalog_reads.saturating_add(1);
-                            audit.catalog_strong |= catalog_is_strong(&entry_path);
+                    (AuditContext::ModelCatalog, json) => {
+                        if is_published_floor_file(json) {
+                            if audit.catalog_reads >= MAX_CATALOG_READS {
+                                false
+                            } else {
+                                audit.catalog_reads = audit.catalog_reads.saturating_add(1);
+                                if floor_catalog_is_valid(&entry_path) {
+                                    audit.catalog_json_count =
+                                        audit.catalog_json_count.saturating_add(1);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        } else if is_cc_catalog_file(json) {
+                            if audit.catalog_reads >= MAX_CATALOG_READS {
+                                false
+                            } else {
+                                audit.catalog_reads = audit.catalog_reads.saturating_add(1);
+                                if cc_catalog_is_valid(&entry_path) {
+                                    audit.catalog_json_count =
+                                        audit.catalog_json_count.saturating_add(1);
+                                    audit.catalog_strong = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        } else if is_published_hash_catalog_file(json) {
+                            if audit.catalog_reads >= MAX_CATALOG_READS {
+                                false
+                            } else {
+                                audit.catalog_reads = audit.catalog_reads.saturating_add(1);
+                                if hosted_published_catalog_is_valid(&entry_path) {
+                                    audit.catalog_json_count =
+                                        audit.catalog_json_count.saturating_add(1);
+                                    audit.catalog_strong = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        } else {
+                            false
                         }
-                        true
                     }
                     _ => false,
                 };
@@ -1058,5 +1222,254 @@ mod tests {
                 |evidence| evidence.kind == crate::core::candidate::EvidenceKind::Configuration
             )
         );
+    }
+
+    fn published_hash_name() -> &'static str {
+        "published-dd94e277e34558eba94e4802d7a10c69.json"
+    }
+
+    fn valid_hosted_catalog() -> &'static str {
+        r#"{"version":2,"fetchedAt":1796819316634,"staleAt":1796822761636,"etag":"\"112e4ab8621a83e18078ec03a7231407\"","source":"hosted","documentBytes":"e30=","sidecar":{},"rootId":"claude-code-release-signing-key"}"#
+    }
+
+    #[test]
+    fn valid_hosted_published_catalog_is_recognized() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        write(
+            &dir.path().join("changelog.md"),
+            b"# Changelog\n- Claude Code fix\n",
+        );
+        write(
+            &dir.path().join("model-catalog").join(published_hash_name()),
+            valid_hosted_catalog().as_bytes(),
+        );
+
+        let outcome = cache_candidate(&located(dir.path()), &summary(dir.path()));
+        let candidate = &outcome.candidates[0];
+        assert_eq!(candidate.risk, CandidateRisk::Low);
+        assert_eq!(candidate.eligibility, CleanupEligibility::PlanningEligible);
+        assert!(candidate.audit_fingerprint.is_some());
+        assert!(
+            !candidate
+                .evidence
+                .iter()
+                .any(|evidence| evidence.detail.contains("unknown cache entries"))
+        );
+    }
+
+    #[test]
+    fn valid_hosted_catalog_completes_verified_claude_cache() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        cache(dir.path());
+        write(
+            &dir.path().join("model-catalog").join(published_hash_name()),
+            valid_hosted_catalog().as_bytes(),
+        );
+        let outcome = cache_candidate(&located(dir.path()), &summary(dir.path()));
+        let candidate = &outcome.candidates[0];
+        assert_eq!(candidate.risk, CandidateRisk::Low);
+        assert_eq!(candidate.eligibility, CleanupEligibility::PlanningEligible);
+        assert!(
+            candidate
+                .evidence
+                .iter()
+                .any(|evidence| evidence.detail.contains("3 catalog JSON file(s)"))
+        );
+    }
+
+    #[test]
+    fn malformed_hosted_published_catalog_requires_review() {
+        for content in [
+            b"{not json".as_slice(),
+            br#"{"version":2,"fetchedAt":1,"staleAt":2,"etag":"x","source":"cdn","documentBytes":"e30="}"#.as_slice(),
+            br#"{"version":2,"fetchedAt":1,"staleAt":2,"etag":"x","source":"hosted","documentBytes":"not base64!"}"#.as_slice(),
+            br#"{"version":2,"fetchedAt":9,"staleAt":2,"etag":"x","source":"hosted","documentBytes":"e30="}"#.as_slice(),
+            br#"{"version":2,"fetchedAt":1,"staleAt":2,"source":"hosted","documentBytes":"e30="}"#.as_slice(),
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            cache(dir.path());
+            write(
+                &dir.path().join("model-catalog").join(published_hash_name()),
+                content,
+            );
+            let outcome = cache_candidate(&located(dir.path()), &summary(dir.path()));
+            let candidate = &outcome.candidates[0];
+            assert_eq!(candidate.risk, CandidateRisk::Review);
+            assert_eq!(candidate.eligibility, CleanupEligibility::ReviewRequired);
+            assert!(
+                candidate
+                    .evidence
+                    .iter()
+                    .any(|evidence| evidence.detail.contains("unknown cache entries")),
+                "malformed hosted catalog must be reported unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_json_and_non_hash_published_files_are_rejected() {
+        for name in [
+            "random.json",
+            "published-not-a-hash.json",
+            "published-0123456789abcdef0123456789abcdeg.json",
+            "session.json",
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            cache(dir.path());
+            write(
+                &dir.path().join("model-catalog").join(name),
+                valid_hosted_catalog().as_bytes(),
+            );
+            let outcome = cache_candidate(&located(dir.path()), &summary(dir.path()));
+            let candidate = &outcome.candidates[0];
+            assert_eq!(
+                candidate.risk,
+                CandidateRisk::Review,
+                "{name} must not be recognized"
+            );
+            assert_eq!(candidate.eligibility, CleanupEligibility::ReviewRequired);
+            assert!(
+                candidate
+                    .evidence
+                    .iter()
+                    .any(|evidence| evidence.detail.contains("unknown cache entries"))
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_floor_and_cc_catalogs_are_not_recognized() {
+        for (name, content) in [
+            (
+                "published-floor.json",
+                b"{\"version\":1,\"sources\":[]}".as_slice(),
+            ),
+            ("published-floor.json", b"{bad".as_slice()),
+            ("published-floor.json", b"{\"foo\":1}".as_slice()),
+            ("catalog-cc.json", b"{bad".as_slice()),
+            ("catalog-cc.json", b"{\"hello\":\"world\"}".as_slice()),
+            (
+                "catalog-cc.json",
+                br#"{"catalog":{"surface":"other"}}"#.as_slice(),
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            cache(dir.path());
+            write(&dir.path().join("model-catalog").join(name), content);
+            let outcome = cache_candidate(&located(dir.path()), &summary(dir.path()));
+            let candidate = &outcome.candidates[0];
+            assert!(
+                candidate.eligibility != CleanupEligibility::PlanningEligible,
+                "{name} with invalid content must stay conservative"
+            );
+        }
+    }
+
+    #[test]
+    fn recognized_catalog_with_mixed_content_stays_review_required() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        cache(dir.path());
+        write(
+            &dir.path().join("model-catalog").join(published_hash_name()),
+            valid_hosted_catalog().as_bytes(),
+        );
+        write(&dir.path().join("notes.txt"), b"user content");
+
+        let outcome = cache_candidate(&located(dir.path()), &summary(dir.path()));
+        let candidate = &outcome.candidates[0];
+        assert_eq!(candidate.risk, CandidateRisk::Review);
+        assert_eq!(candidate.eligibility, CleanupEligibility::ReviewRequired);
+    }
+
+    #[test]
+    fn oversized_catalog_is_not_sampled_as_safe() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        cache(dir.path());
+        let mut content = valid_hosted_catalog().as_bytes().to_vec();
+        content.extend(std::iter::repeat_n(b' ', 1024 * 1024));
+        write(
+            &dir.path().join("model-catalog").join(published_hash_name()),
+            &content,
+        );
+        let outcome = cache_candidate(&located(dir.path()), &summary(dir.path()));
+        let candidate = &outcome.candidates[0];
+        assert_eq!(candidate.risk, CandidateRisk::Review);
+        assert_eq!(candidate.eligibility, CleanupEligibility::ReviewRequired);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_hosted_catalog_is_not_recognized() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        cache(dir.path());
+        let target = dir.path().join("hosted-real.json");
+        write(&target, valid_hosted_catalog().as_bytes());
+        std::os::unix::fs::symlink(
+            &target,
+            dir.path().join("model-catalog").join(published_hash_name()),
+        )
+        .expect("symlink");
+        let outcome = cache_candidate(&located(dir.path()), &summary(dir.path()));
+        let candidate = &outcome.candidates[0];
+        assert_eq!(candidate.risk, CandidateRisk::Review);
+        assert_eq!(candidate.eligibility, CleanupEligibility::ReviewRequired);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_hosted_catalog_is_not_accepted_as_safe() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        cache(dir.path());
+        let path = dir.path().join("model-catalog").join(published_hash_name());
+        write(&path, valid_hosted_catalog().as_bytes());
+        let original = std::fs::metadata(&path).expect("meta").permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+            .expect("unreadable");
+        let outcome = cache_candidate(&located(dir.path()), &summary(dir.path()));
+        std::fs::set_permissions(&path, original).expect("restore perms");
+        let candidate = &outcome.candidates[0];
+        assert_eq!(candidate.risk, CandidateRisk::Review);
+        assert_eq!(candidate.eligibility, CleanupEligibility::ReviewRequired);
+    }
+
+    #[test]
+    fn floor_only_metadata_is_not_strong_catalog_evidence() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        write(
+            &dir.path().join("changelog.md"),
+            b"# Changelog\n- Claude Code fix\n",
+        );
+        write(
+            &dir.path().join("model-catalog/published-floor.json"),
+            br#"{"version":1,"sources":{}}"#,
+        );
+        let outcome = cache_candidate(&located(dir.path()), &summary(dir.path()));
+        let candidate = &outcome.candidates[0];
+        assert_eq!(candidate.risk, CandidateRisk::Review);
+        assert_eq!(candidate.eligibility, CleanupEligibility::ReviewRequired);
+    }
+
+    #[test]
+    fn protected_entries_remain_protected_even_with_recognized_catalog() {
+        for name in [
+            ".credentials.json",
+            "settings.json",
+            "history.jsonl",
+            "sessions",
+            "projects",
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            cache(dir.path());
+            write(
+                &dir.path().join("model-catalog").join(published_hash_name()),
+                valid_hosted_catalog().as_bytes(),
+            );
+            write(&dir.path().join(name), b"protected");
+            let outcome = cache_candidate(&located(dir.path()), &summary(dir.path()));
+            let candidate = &outcome.candidates[0];
+            assert_eq!(candidate.risk, CandidateRisk::Protected, "{name}");
+            assert_eq!(candidate.eligibility, CleanupEligibility::Protected);
+        }
     }
 }

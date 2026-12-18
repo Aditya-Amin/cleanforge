@@ -345,6 +345,58 @@ pub fn backup_path(dir: &Path) -> PathBuf {
     dir.to_path_buf()
 }
 
+/// The whole-disk block device behind a path (Linux), when resolvable.
+///
+/// `/sys/dev/block/<major>:<minor>` resolves to the device node's sysfs
+/// directory; the first component after `/block/` is the physical disk
+/// (`nvme0n1`, `sda`, …) that partitions and their filesystems share.
+#[cfg(target_os = "linux")]
+fn whole_disk(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let device = std::fs::metadata(path).ok()?.dev();
+    let (major, minor) = (libc::major(device), libc::minor(device));
+    let link = format!("/sys/dev/block/{major}:{minor}");
+    let target = std::fs::canonicalize(link).ok()?;
+    let text = target.to_string_lossy();
+    let after = text.split("/block/").nth(1)?;
+    let disk = after.split('/').next()?;
+    if disk.is_empty() {
+        return None;
+    }
+    Some(disk.to_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn whole_disk(_path: &Path) -> Option<String> {
+    None
+}
+
+/// Whether the database and the backup directory live on the same
+/// physical disk. `None` means it could not be established.
+#[must_use]
+pub fn same_physical_disk(database: &Path, backup_dir: &Path) -> Option<bool> {
+    let db_disk = whole_disk(database)?;
+    let backup_disk = whole_disk(backup_dir)?;
+    Some(db_disk == backup_disk)
+}
+
+/// Plain-language warning when a backup shares the database's drive.
+///
+/// A backup on the same drive protects against mistakes, not against
+/// drive failure. Printed before approval so the owner can choose an
+/// external destination when one is available.
+#[must_use]
+pub fn same_disk_warning(database: &Path, backup_dir: &Path) -> Option<String> {
+    match same_physical_disk(database, backup_dir) {
+        Some(true) => Some(
+            "This backup is on the same drive as the database. It protects against \
+             mistakes, not against drive failure."
+                .to_owned(),
+        ),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{create_backup, verify_backup};

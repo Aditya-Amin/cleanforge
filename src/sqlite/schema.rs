@@ -259,8 +259,16 @@ pub fn validate(conn: &Connection) -> Result<SchemaInfo, String> {
             .zip(SUPPORTED_MIGRATIONS)
             .any(|(actual, expected)| actual != expected)
     {
+        // Fail closed with a message a non-technical owner can act on.
+        // A newer OpenCode may have changed how data is stored; deleting
+        // rows with an old map is exactly the kind of invention this
+        // project refuses.
         return Err(format!(
-            "unsupported migration set: found {} migration(s), latest {}",
+            "This OpenCode database was created by a different OpenCode \
+             version than CleanForge has been audited for. Supported: \
+             OpenCode 2.4.2 (migrations up to 20261120004954_machine-key); \
+             found {} migration(s) with latest {}. Update CleanForge or \
+             use an OpenCode version CleanForge supports. Nothing was changed.",
             migrations.len(),
             migrations.last().map_or("none", String::as_str)
         ));

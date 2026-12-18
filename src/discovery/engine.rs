@@ -267,6 +267,26 @@ pub fn discover(
         }
     }
 
+    // Only the scan root can be planned: the planner refuses anything
+    // outside it, and quarantine is a same-filesystem rename. A fixed
+    // location outside the root (a system temp dir, for example) would
+    // otherwise be advertised as recoverable but never become a plan.
+    let outside_root: Vec<PathBuf> = candidates
+        .iter()
+        .filter(|candidate| !candidate.path().starts_with(&root))
+        .map(|candidate| candidate.path().to_path_buf())
+        .collect();
+    if !outside_root.is_empty() {
+        for path in &outside_root {
+            warnings.push(crate::discovery::DiscoveryWarning::new(
+                path.clone(),
+                crate::discovery::DiscoveryWarningKind::Unsupported,
+                "outside the scanned folder; not offered for cleanup",
+            ));
+        }
+        candidates.retain(|candidate| candidate.path().starts_with(&root));
+    }
+
     let mut candidates = deduplicate(candidates);
     annotate_relationships(&mut candidates);
     candidates.sort_by(|left, right| {

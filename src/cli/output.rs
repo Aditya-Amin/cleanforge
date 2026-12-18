@@ -236,6 +236,468 @@ pub fn emit_quarantine_operation(
     }
 }
 
+/// Print reservation-ledger diagnostics and decoded reservations.
+///
+/// # Errors
+///
+/// Returns the underlying stdout error.
+#[allow(clippy::too_many_lines)]
+pub fn emit_reservation_report(
+    report: &crate::quarantine::ReservationLedgerReport,
+    json: bool,
+) -> io::Result<()> {
+    if json {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            schema_version: u32,
+            command: &'a str,
+            ok: bool,
+            data: &'a crate::quarantine::ReservationLedgerReport,
+        }
+        let envelope = Envelope {
+            schema_version: SCHEMA_VERSION,
+            command: "quarantine reservations",
+            ok: true,
+            data: report,
+        };
+        let mut document = serde_json::to_string(&envelope).map_err(io::Error::other)?;
+        document.push('\n');
+        write_stdout(&document)
+    } else {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        let _ = writeln!(text, "Reservation ledger: {}", report.ledger_path);
+        let _ = writeln!(
+            text,
+            "  schema version: {} (legacy entries preserved; no migration performed)",
+            report.schema_version
+        );
+        let _ = writeln!(
+            text,
+            "  integrity mechanism: {}",
+            report.integrity_mechanism
+        );
+        let _ = writeln!(
+            text,
+            "  authenticated: {} (same-account local-state tampering is not cryptographic protection)",
+            report.integrity_authenticated
+        );
+        let _ = writeln!(text, "  migration: {}", report.migration_status);
+        let _ = writeln!(
+            text,
+            "  entries: {} / {} · available capacity: {} · bytes: {} / {} · exists: {}",
+            report.entry_count,
+            report.max_entries,
+            report.available_entries,
+            report.ledger_bytes,
+            report.ledger_max_bytes,
+            report.ledger_exists
+        );
+        let _ = writeln!(
+            text,
+            "  active: {} (pending {}, executing {}, recovery_required {}) · terminal: {} (completed {}, released {}, conflict {})",
+            report.active_count,
+            report.pending_count,
+            report.executing_count,
+            report.recovery_required_count,
+            report.terminal_count,
+            report.completed_count,
+            report.released_count,
+            report.conflict_count
+        );
+        let _ = writeln!(
+            text,
+            "  archive: {} ({}) · entries: {} / {} · archive bytes limit: {}",
+            report.archive_path,
+            if report.metadata.archive_exists {
+                "exists"
+            } else {
+                "missing"
+            },
+            report.archive_entry_count,
+            report.archive_max_entries,
+            report.archive_max_bytes
+        );
+        let _ = writeln!(
+            text,
+            "  retention policy: {}",
+            report.retention_policy.summary
+        );
+        let _ = writeln!(
+            text,
+            "  platform: {} · lock: {}",
+            report.platform.target_os, report.platform.lock_backend
+        );
+        let _ = writeln!(
+            text,
+            "  Linux runtime verification: {}",
+            report.platform.linux_runtime_verification
+        );
+        let _ = writeln!(
+            text,
+            "  Windows native runtime verification: {}",
+            report.platform.windows_native_runtime_verification
+        );
+        if let Some(mode) = &report.metadata.ledger_mode {
+            let _ = writeln!(
+                text,
+                "  ledger mode: {} · owner uid: {:?} · expected uid: {:?}",
+                mode, report.metadata.ledger_owner_uid, report.metadata.expected_owner_uid
+            );
+        }
+        if report.metadata.warnings.is_empty() {
+            let _ = writeln!(text, "  ownership/permission warnings: none");
+        } else {
+            let _ = writeln!(text, "  ownership/permission warnings:");
+            for warning in &report.metadata.warnings {
+                let _ = writeln!(text, "    - {warning}");
+            }
+        }
+        if report.reservations.is_empty() {
+            let _ = writeln!(text, "No operation reservations are recorded.");
+        } else {
+            let _ = writeln!(text, "Reservations:");
+            for reservation in &report.reservations {
+                let _ = writeln!(text, "\n{}", format_reservation(reservation));
+            }
+        }
+        write_stdout(&text)
+    }
+}
+
+/// Print a read-only metadata ownership/permission diagnostic.
+///
+/// # Errors
+///
+/// Returns the underlying stdout error.
+pub fn emit_permission_report(
+    report: &crate::quarantine::MetadataPermissionReport,
+    json: bool,
+) -> io::Result<()> {
+    if json {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            schema_version: u32,
+            command: &'a str,
+            ok: bool,
+            data: &'a crate::quarantine::MetadataPermissionReport,
+        }
+        let envelope = Envelope {
+            schema_version: SCHEMA_VERSION,
+            command: "quarantine permissions",
+            ok: true,
+            data: report,
+        };
+        let mut document = serde_json::to_string(&envelope).map_err(io::Error::other)?;
+        document.push('\n');
+        write_stdout(&document)
+    } else {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        let _ = writeln!(
+            text,
+            "Quarantine metadata permission diagnostic (READ-ONLY; changed nothing)"
+        );
+        let _ = writeln!(text, "  safety: {}", report.mutation_safety_summary);
+        let _ = writeln!(text, "  boundary: {}", report.security_boundary);
+        for check in &report.checks {
+            let _ = writeln!(
+                text,
+                "  [{}] {}: {} · exists={} · blocked={}",
+                check.status, check.target, check.path, check.exists, check.mutation_blocked
+            );
+            let _ = writeln!(
+                text,
+                "      type={} · file_type={}",
+                check.file_type, check.file_type
+            );
+            if let Some(mode) = &check.mode {
+                let _ = writeln!(
+                    text,
+                    "      mode={} owner_uid={:?} expected_uid={:?}",
+                    mode, check.owner_uid, check.expected_owner_uid
+                );
+            }
+            let _ = writeln!(text, "      reason: {}", check.reason);
+            if let Some(remediation) = &check.remediation {
+                let _ = writeln!(text, "      action: {remediation}");
+            }
+        }
+        if report.blocking_issues.is_empty() {
+            let _ = writeln!(text, "  blocking issues: none");
+        } else {
+            let _ = writeln!(text, "  blocking issues:");
+            for issue in &report.blocking_issues {
+                let _ = writeln!(text, "    - {issue}");
+            }
+        }
+        if report.warnings.is_empty() {
+            let _ = writeln!(text, "  warnings: none");
+        } else {
+            let _ = writeln!(text, "  warnings:");
+            for warning in &report.warnings {
+                let _ = writeln!(text, "    - {warning}");
+            }
+        }
+        write_stdout(&text)
+    }
+}
+
+/// Print a read-only reservation retention compaction preview.
+///
+/// # Errors
+///
+/// Returns the underlying stdout error.
+pub fn emit_reservation_compaction_plan(
+    plan: &crate::quarantine::ReservationCompactionPlan,
+    json: bool,
+) -> io::Result<()> {
+    if json {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            schema_version: u32,
+            command: &'a str,
+            ok: bool,
+            data: &'a crate::quarantine::ReservationCompactionPlan,
+        }
+        let envelope = Envelope {
+            schema_version: SCHEMA_VERSION,
+            command: "quarantine reservation-retention",
+            ok: true,
+            data: plan,
+        };
+        let mut document = serde_json::to_string(&envelope).map_err(io::Error::other)?;
+        document.push('\n');
+        write_stdout(&document)
+    } else {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        let _ = writeln!(
+            text,
+            "Reservation retention preview (READ-ONLY; nothing changed)"
+        );
+        let _ = writeln!(text, "  ledger: {}", plan.ledger_path);
+        let _ = writeln!(text, "  archive: {}", plan.archive_path);
+        let _ = writeln!(text, "  integrity: {}", plan.integrity_mechanism);
+        let _ = writeln!(
+            text,
+            "  ledger entries before: {} · would archive: {} · would retain: {}",
+            plan.ledger_entries_before, plan.eligible_terminal_count, plan.retained_count
+        );
+        let _ = writeln!(
+            text,
+            "  archive entries: {} → {} (limit {}) · archive bytes limit {}",
+            plan.archive_entries_before,
+            plan.archive_entries_after,
+            plan.archive_max_entries,
+            plan.archive_max_bytes
+        );
+        let _ = writeln!(text, "  retention policy: {}", plan.retention_policy);
+        let _ = writeln!(text, "  would archive (terminal only):");
+        if plan.would_archive.is_empty() {
+            let _ = writeln!(text, "    (none)");
+        }
+        for item in &plan.would_archive {
+            let _ = writeln!(
+                text,
+                "    {} state={} type={} ops={:?} fingerprint={}",
+                item.reservation_id,
+                item.state,
+                item.reservation_type,
+                item.operation_ids,
+                item.reservation_fingerprint
+            );
+        }
+        let _ = writeln!(text, "  would retain (active states are never pruned):");
+        for item in &plan.would_retain {
+            let _ = writeln!(
+                text,
+                "    {} state={} type={} ops={:?} fingerprint={}",
+                item.reservation_id,
+                item.state,
+                item.reservation_type,
+                item.operation_ids,
+                item.reservation_fingerprint
+            );
+        }
+        let _ = writeln!(
+            text,
+            "  authorization fingerprint: {}",
+            plan.authorization_fingerprint
+        );
+        let _ = writeln!(
+            text,
+            "  apply explicitly with: cleanforge quarantine compact-reservations --approve {} --reason <reason>",
+            plan.authorization_fingerprint
+        );
+        write_stdout(&text)
+    }
+}
+
+/// Print the result of explicitly authorized terminal compaction.
+///
+/// # Errors
+///
+/// Returns the underlying stdout error.
+pub fn emit_reservation_compaction_outcome(
+    outcome: &crate::quarantine::ReservationCompactionOutcome,
+    json: bool,
+) -> io::Result<()> {
+    if json {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            schema_version: u32,
+            command: &'a str,
+            ok: bool,
+            data: &'a crate::quarantine::ReservationCompactionOutcome,
+        }
+        let envelope = Envelope {
+            schema_version: SCHEMA_VERSION,
+            command: "quarantine compact-reservations",
+            ok: true,
+            data: outcome,
+        };
+        let mut document = serde_json::to_string(&envelope).map_err(io::Error::other)?;
+        document.push('\n');
+        write_stdout(&document)
+    } else {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        let _ = writeln!(text, "Reservation retention compaction completed");
+        let _ = writeln!(text, "  ledger: {}", outcome.ledger_path);
+        let _ = writeln!(text, "  archive: {}", outcome.archive_path);
+        let _ = writeln!(
+            text,
+            "  authorization: {}",
+            outcome.authorization_fingerprint
+        );
+        let _ = writeln!(
+            text,
+            "  archived: {} · retained: {} · ledger entries: {} · archive entries: {}",
+            outcome.archived.len(),
+            outcome.retained.len(),
+            outcome.ledger_entries_after,
+            outcome.archive_entries_after
+        );
+        for item in &outcome.archived {
+            let _ = writeln!(
+                text,
+                "    archived {} state={} fingerprint={}",
+                item.reservation_id, item.state, item.reservation_fingerprint
+            );
+        }
+        for item in &outcome.retained {
+            let _ = writeln!(
+                text,
+                "    retained {} state={} fingerprint={}",
+                item.reservation_id, item.state, item.reservation_fingerprint
+            );
+        }
+        write_stdout(&text)
+    }
+}
+
+/// Print one durable reservation.
+///
+/// # Errors
+///
+/// Returns the underlying stdout error.
+pub fn emit_reservation(
+    reservation: &crate::quarantine::Reservation,
+    command: &str,
+    json: bool,
+) -> io::Result<()> {
+    if json {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            schema_version: u32,
+            command: &'a str,
+            ok: bool,
+            data: &'a crate::quarantine::Reservation,
+        }
+        let envelope = Envelope {
+            schema_version: SCHEMA_VERSION,
+            command,
+            ok: true,
+            data: reservation,
+        };
+        let mut document = serde_json::to_string(&envelope).map_err(io::Error::other)?;
+        document.push('\n');
+        write_stdout(&document)
+    } else {
+        write_stdout(&format!("{}\n", format_reservation(reservation)))
+    }
+}
+
+fn format_reservation(reservation: &crate::quarantine::Reservation) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "Reservation {}: {} · {} · session {} · pid {}",
+        reservation.reservation_id,
+        reservation.state.as_str(),
+        reservation.reservation_type.as_str(),
+        reservation.session_id,
+        reservation.process_id
+    );
+    let _ = writeln!(
+        text,
+        "  exact operations ({}): {}",
+        reservation.operation_count,
+        reservation.operation_ids.join(", ")
+    );
+    let _ = writeln!(
+        text,
+        "  created_at_unix_ms: {} · last_validated_unix_ms: {}",
+        reservation.created_at_unix_ms,
+        reservation
+            .last_validated_unix_ms
+            .map_or_else(|| "never".to_owned(), |value| value.to_string())
+    );
+    let _ = writeln!(
+        text,
+        "  approval snapshot: {}",
+        reservation.approval_fingerprint
+    );
+    let _ = writeln!(
+        text,
+        "  reservation snapshot: {}",
+        reservation.reservation_fingerprint
+    );
+    let _ = writeln!(
+        text,
+        "  audit correlation: {}",
+        reservation.audit_correlation_id
+    );
+    if let Some(reason) = &reservation.release_reason {
+        let _ = writeln!(text, "  explicit reason: {reason}");
+    }
+    for operation in &reservation.operations {
+        let _ = writeln!(
+            text,
+            "  operation {} snapshot {}",
+            operation.operation_id, operation.snapshot_fingerprint
+        );
+    }
+    let intervention = match reservation.state {
+        crate::quarantine::ReservationState::Pending => {
+            "owner can execute, cancel or release; other sessions are blocked"
+        }
+        crate::quarantine::ReservationState::Executing => {
+            "execution in progress; if no owner is active require explicit recovery review"
+        }
+        crate::quarantine::ReservationState::RecoveryRequired => {
+            "owner/operator intervention required: inspect and resolve explicitly"
+        }
+        crate::quarantine::ReservationState::Completed => "completed; no active block",
+        crate::quarantine::ReservationState::Released => "released; no active block",
+        crate::quarantine::ReservationState::Conflict => "conflicted; no active block",
+    };
+    let _ = writeln!(text, "  intervention: {intervention}");
+    text
+}
+
 /// Print a restore outcome.
 ///
 /// # Errors
@@ -530,7 +992,15 @@ pub fn error_kind(error: &CleanforgeError) -> &'static str {
         CleanforgeError::Discovery(_) => "discovery",
         CleanforgeError::Plan(_) => "plan",
         CleanforgeError::Execution(_) => "execution",
-        CleanforgeError::Quarantine(_) => "quarantine",
+        CleanforgeError::Quarantine(error) => match error {
+            crate::quarantine::QuarantineError::Busy(_) => "busy",
+            crate::quarantine::QuarantineError::LockError(_) => "lock_error",
+            crate::quarantine::QuarantineError::ApprovalConflict(_)
+            | crate::quarantine::QuarantineError::Conflict { .. } => "conflict",
+            crate::quarantine::QuarantineError::ReservationConflict(_) => "reservation_conflict",
+            crate::quarantine::QuarantineError::ReservationError(_) => "reservation_error",
+            _ => "quarantine",
+        },
         CleanforgeError::Io { .. } => "io",
         #[cfg(all(target_os = "linux", feature = "sqlite"))]
         CleanforgeError::Sqlite(error) => error.kind(),
@@ -709,6 +1179,81 @@ fn sanitize_control(text: &str) -> String {
     text.chars()
         .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
         .collect()
+}
+
+/// Print a payload-directory audit, or its JSON envelope.
+///
+/// # Errors
+///
+/// Returns the underlying stdout error.
+pub fn emit_payload_audit(
+    report: &crate::quarantine::PayloadAuditReport,
+    json: bool,
+) -> io::Result<()> {
+    if json {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            schema_version: u32,
+            command: &'a str,
+            ok: bool,
+            data: &'a crate::quarantine::PayloadAuditReport,
+        }
+        let envelope = Envelope {
+            schema_version: SCHEMA_VERSION,
+            command: "quarantine audit",
+            ok: true,
+            data: report,
+        };
+        let mut document = serde_json::to_string(&envelope).map_err(io::Error::other)?;
+        document.push('\n');
+        write_stdout(&document)
+    } else {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        let _ = writeln!(text, "CleanForge quarantine payload audit (read-only)");
+        let _ = writeln!(text, "  manifest           {}", report.manifest_path);
+        let _ = writeln!(text, "  payload root       {}", report.payload_root);
+        if let Some(error) = &report.manifest_error {
+            let _ = writeln!(text, "  manifest error     {error}");
+        }
+        let _ = writeln!(
+            text,
+            "  directories        {}\n  matched            {}\n  orphaned           {}\n  incomplete         {}\n  ambiguous          {}\n  unsafe to inspect  {}",
+            report.directories_total,
+            report.counts.matched,
+            report.counts.orphaned,
+            report.counts.incomplete,
+            report.counts.ambiguous,
+            report.counts.unsafe_to_inspect
+        );
+        let _ = writeln!(
+            text,
+            "  manifest records without payload: {}",
+            report.manifest_records_without_payload.len()
+        );
+        for row in &report.directories {
+            let _ = writeln!(
+                text,
+                "  {:<10} {}  ({} files, {} dirs, {} B apparent, {} B allocated) — {}",
+                format!("{:?}", row.classification),
+                row.name,
+                row.file_count,
+                row.directory_count,
+                row.logical_apparent_bytes,
+                row.allocated_bytes
+                    .map_or_else(|| "?".to_owned(), |v| v.to_string()),
+                row.reason
+            );
+        }
+        for missing in &report.manifest_records_without_payload {
+            let _ = writeln!(
+                text,
+                "  missing payload record {} [{}] {}",
+                missing.operation_id, missing.state, missing.payload_path
+            );
+        }
+        write_stdout(&text)
+    }
 }
 
 #[cfg(test)]

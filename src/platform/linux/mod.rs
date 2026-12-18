@@ -90,6 +90,35 @@ impl Platform for LinuxPlatform {
         }
     }
 
+    #[allow(unsafe_code)] // confined to documented statx call
+    fn birth_time(&self, path: &std::path::Path) -> Option<(i64, i64)> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut statx = std::mem::MaybeUninit::<libc::statx>::zeroed();
+        // SAFETY: the path is NUL-terminated, the buffer points to writable
+        // memory of the correct type, and statx only writes into it.
+        let result = unsafe {
+            libc::statx(
+                libc::AT_FDCWD,
+                c.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+                libc::STATX_BTIME,
+                statx.as_mut_ptr(),
+            )
+        };
+        if result != 0 {
+            return None;
+        }
+        // SAFETY: statx returned success and initialized the buffer.
+        let statx = unsafe { statx.assume_init() };
+        if statx.stx_mask & libc::STATX_BTIME == 0 {
+            return None;
+        }
+        Some((statx.stx_btime.tv_sec, i64::from(statx.stx_btime.tv_nsec)))
+    }
+
     fn same_filesystem(&self, left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
         left.dev() == right.dev()

@@ -71,6 +71,21 @@ pub enum OperationStatus {
     },
 }
 
+/// Execution evidence for one planned candidate (never file contents).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OperationDetail {
+    /// Bytes measured when the plan was built.
+    pub planned_bytes: u64,
+    /// Plan-time content fingerprint (directories only), canonical form.
+    pub plan_fingerprint: Option<String>,
+    /// Fingerprint measured immediately before execution, when reached.
+    pub executor_fingerprint: Option<String>,
+    /// Stable reason code for a skip/failure.
+    pub reason_code: Option<String>,
+    /// Whether the payload rename actually happened.
+    pub renamed: bool,
+}
+
 /// Result for one planned candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationOutcome {
@@ -80,6 +95,62 @@ pub struct OperationOutcome {
     pub path: PathBuf,
     /// What happened.
     pub status: OperationStatus,
+    /// Exact per-item execution evidence.
+    pub detail: OperationDetail,
+}
+
+impl OperationOutcome {
+    /// Build an outcome for a candidate with plan-time evidence filled in.
+    #[must_use]
+    pub fn new(
+        candidate: &crate::plan::PlanCandidate,
+        status: OperationStatus,
+        detail: OperationDetail,
+    ) -> Self {
+        Self {
+            candidate_id: candidate.candidate_id.clone(),
+            path: PathBuf::from(&candidate.path),
+            status,
+            detail,
+        }
+    }
+}
+
+fn planned_detail(candidate: &crate::plan::PlanCandidate) -> OperationDetail {
+    OperationDetail {
+        planned_bytes: candidate.apparent_size,
+        plan_fingerprint: candidate
+            .fingerprint
+            .as_ref()
+            .map(crate::plan::DirectoryFingerprint::canonical),
+        ..OperationDetail::default()
+    }
+}
+
+/// Stable code for a human-readable executor reason.
+#[must_use]
+pub fn reason_code(reason: &str) -> &'static str {
+    if reason.contains("contents changed since planning") {
+        "fingerprint_changed"
+    } else if reason.contains("identity changed") {
+        "identity_changed"
+    } else if reason.contains("modified since planning") {
+        "metadata_changed"
+    } else if reason.contains("file size changed") {
+        "file_size_changed"
+    } else if reason.contains("no longer exists") || reason.contains("disappeared") {
+        "missing"
+    } else if reason.contains("protected") {
+        "protected"
+    } else if reason.contains("different filesystems") {
+        "cross_filesystem"
+    } else if reason.contains("symlink") {
+        "symlink"
+    } else if reason.contains("cancelled") {
+        "cancelled"
+    } else {
+        "other"
+    }
 }
 
 /// Result of executing a plan.
@@ -188,6 +259,9 @@ fn execute_plan_inner(
     let started = Instant::now();
     let started_unix_ms = time::now_unix_millis();
 
+    let layout = crate::quarantine::QuarantineLayout::from_paths(paths);
+    let _lock = crate::quarantine::QuarantineLock::acquire(&layout)
+        .map_err(|error| ExecutionError::Aborted(error.to_string()))?;
     if plan.candidates.is_empty() {
         return Err(ExecutionError::EmptyPlan);
     }
@@ -245,6 +319,10 @@ fn execute_plan_inner(
                     created_at_unix_ms: now_ms,
                     updated_at_unix_ms: now_ms,
                     recovery_from: None,
+                    purge_started: false,
+                    mount_id: None,
+                    birth_time_secs: None,
+                    birth_time_nanos: None,
                     state: OperationState::Prepared,
                     message: None,
                     plan_root: Some(plan.root.clone()),
@@ -252,11 +330,13 @@ fn execute_plan_inner(
                 accepted.push((index, record));
             }
             Err(reason) => {
-                outcomes.push(OperationOutcome {
-                    candidate_id: candidate.candidate_id.clone(),
-                    path: PathBuf::from(&candidate.path),
-                    status: OperationStatus::Skipped { reason },
-                });
+                let mut detail = planned_detail(candidate);
+                detail.reason_code = Some(reason_code(&reason).to_owned());
+                outcomes.push(OperationOutcome::new(
+                    candidate,
+                    OperationStatus::Skipped { reason },
+                    detail,
+                ));
             }
         }
     }
@@ -288,6 +368,7 @@ fn execute_plan_inner(
                 candidate_id: record.candidate_id.clone(),
                 path: record.original_path.clone(),
                 status: OperationStatus::Failed { reason },
+                detail: OperationDetail::default(),
             });
             continue;
         };
@@ -306,10 +387,16 @@ fn execute_plan_inner(
                 status: OperationStatus::Skipped {
                     reason: "cancelled before execution".to_owned(),
                 },
+                detail: OperationDetail {
+                    planned_bytes: candidate.apparent_size,
+                    reason_code: Some("cancelled".to_owned()),
+                    ..OperationDetail::default()
+                },
             });
             continue;
         }
 
+        let mut detail = planned_detail(candidate);
         let status = quarantine_one(
             platform,
             &layout,
@@ -322,7 +409,13 @@ fn execute_plan_inner(
             cancellation,
             now_ms,
             observer,
+            &mut detail,
         )?;
+
+        if let OperationStatus::Skipped { reason } | OperationStatus::Failed { reason } = &status {
+            detail.reason_code = Some(reason_code(reason).to_owned());
+        }
+        detail.renamed = matches!(status, OperationStatus::Quarantined { .. });
 
         if matches!(status, OperationStatus::Skipped { .. }) && cancellation.is_cancelled() {
             cancelled = true;
@@ -339,6 +432,7 @@ fn execute_plan_inner(
             candidate_id: record.candidate_id.clone(),
             path: record.original_path.clone(),
             status,
+            detail,
         });
 
         if stop_after_recovery {
@@ -357,6 +451,10 @@ fn execute_plan_inner(
                     path: remaining.original_path.clone(),
                     status: OperationStatus::Skipped {
                         reason: "execution stopped after a recovery condition".to_owned(),
+                    },
+                    detail: OperationDetail {
+                        reason_code: Some("other".to_owned()),
+                        ..OperationDetail::default()
                     },
                 });
             }
@@ -382,6 +480,7 @@ fn quarantine_one(
     cancellation: &CancellationToken,
     now_ms: u64,
     observer: &dyn TransactionObserver,
+    detail: &mut OperationDetail,
 ) -> Result<OperationStatus, ExecutionError> {
     let path = Path::new(&candidate.path);
 
@@ -475,6 +574,7 @@ fn quarantine_one(
                 }
             };
 
+            detail.executor_fingerprint = Some(measured.fingerprint.canonical());
             if !expected.matches(&measured.fingerprint) {
                 return Ok(OperationStatus::Skipped {
                     reason: "directory contents changed since planning".to_owned(),
@@ -941,7 +1041,20 @@ mod tests {
         }
 
         fn recover(&self) {
-            let _report = manager::recover(&self.layout(), 5_000, &|_| None).expect("recover");
+            let inspection = manager::recover(&self.layout(), 5_000, &|_| None).expect("inspect");
+            assert!(!inspection.changed, "inspection must be read-only");
+            for entry in &inspection.unresolved {
+                if entry.explicit_reconciliation_available {
+                    manager::reconcile_recovery(
+                        &self.layout(),
+                        &entry.operation_id,
+                        &entry.snapshot_fingerprint,
+                        5_001,
+                        &|_| None,
+                    )
+                    .expect("explicit reconciliation");
+                }
+            }
         }
 
         fn state(&self) -> OperationState {
@@ -1046,7 +1159,20 @@ mod tests {
         let manifest = manager::load_manifest(&layout).expect("manifest");
         assert_eq!(manifest.operations.len(), 2);
 
-        manager::recover(&layout, 5_000, &|_| None).expect("recover");
+        let inspection = manager::recover(&layout, 5_000, &|_| None).expect("inspect");
+        assert!(!inspection.changed, "inspection is read-only");
+        for entry in &inspection.unresolved {
+            if entry.explicit_reconciliation_available {
+                manager::reconcile_recovery(
+                    &layout,
+                    &entry.operation_id,
+                    &entry.snapshot_fingerprint,
+                    5_001,
+                    &|_| None,
+                )
+                .expect("explicit reconciliation");
+            }
+        }
         let manifest = manager::load_manifest(&layout).expect("manifest");
         let states: Vec<OperationState> = manifest
             .operations

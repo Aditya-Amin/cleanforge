@@ -27,9 +27,10 @@ impl Workstation {
     fn new() -> Self {
         let base = tempfile::tempdir().expect("temp dir");
         let home = base.path().join("home");
-        let tmp = base.path().join("tmp");
-        std::fs::create_dir_all(&home).expect("home");
-        std::fs::create_dir_all(&tmp).expect("tmp");
+        // The user temp directory lives inside the scan root: a location
+        // outside it is no longer advertised (see the dedicated test).
+        let tmp = home.join(".tmp");
+        std::fs::create_dir_all(&tmp).expect("home tmp");
         Self { base }
     }
 
@@ -38,7 +39,7 @@ impl Workstation {
     }
 
     fn tmp(&self) -> PathBuf {
-        self.base.path().join("tmp")
+        self.home().join(".tmp")
     }
 
     fn write(&self, relative: &str, bytes: usize) {
@@ -81,9 +82,16 @@ impl Workstation {
     }
 
     fn discover(&self, request: &DiscoveryRequest) -> DiscoveryReport {
+        Self::discover_with_env(request, &self.env())
+    }
+
+    fn discover_with_env(
+        request: &DiscoveryRequest,
+        env: &DiscoveryEnvironment,
+    ) -> DiscoveryReport {
         discover(
             platform::current().as_ref(),
-            &self.env(),
+            env,
             request,
             &NoopSink,
             &CancellationToken::new(),
@@ -255,6 +263,37 @@ fn verified_caches_are_low_risk_and_planning_eligible() {
 }
 
 #[test]
+fn temp_dirs_outside_the_scan_root_are_not_offered() {
+    // A home-rooted scan cannot plan /tmp: quarantine is a same-filesystem
+    // rename inside the scan root. Advertising it would repeat the exact
+    // "large estimate, empty plan" failure. It is reported, not offered.
+    let station = Workstation::new();
+    let outside = station.base.path().join("outside-tmp");
+    std::fs::create_dir_all(&outside).expect("outside tmp");
+    std::fs::write(outside.join("junk.bin"), vec![b'x'; 64]).expect("write");
+    let mut env = station.env();
+    env.temp_dirs = vec![outside.clone()];
+    let report = Workstation::discover_with_env(&request(), &env);
+    assert!(
+        find(&report, CandidateCategory::Temp).is_empty(),
+        "{:?}",
+        report
+            .candidates
+            .iter()
+            .map(Candidate::path)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.path == outside),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[test]
 fn generic_cache_and_temp_require_review() {
     let station = populated();
     let report = station.discover(&request());
@@ -300,7 +339,7 @@ fn sizes_match_the_fixture() {
     assert_eq!(by_path(&report, "__pycache__").apparent_size, 50);
     assert_eq!(by_path(&report, ".venv").apparent_size, 30);
     assert_eq!(by_path(&report, "dist").apparent_size, 60);
-    assert_eq!(by_path(&report, "tmp").apparent_size, 70);
+    assert_eq!(by_path(&report, ".tmp").apparent_size, 70);
 
     // Eligible: npm 300 + pip 100 + __pycache__ 50. The review-only cache,
     // node_modules, venv, build output and temp directory are excluded.
@@ -632,7 +671,7 @@ fn candidates_carry_application_identity() {
         by_path(&report, "node_modules").application,
         Some(CandidateApplication::Node)
     );
-    assert_eq!(by_path(&report, "tmp").application, None);
+    assert_eq!(by_path(&report, ".tmp").application, None);
     assert_eq!(by_path(&report, ".cache").application, None);
 }
 

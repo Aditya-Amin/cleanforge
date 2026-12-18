@@ -122,6 +122,347 @@ pub struct CleanupOutcome {
     pub note: String,
 }
 
+/// One conversation/session in the read-only project analysis.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionInfo {
+    /// Session id.
+    pub id: String,
+    /// Human-readable title.
+    pub title: String,
+    /// Last activity timestamp in milliseconds, when available.
+    pub last_activity_unix_ms: i64,
+    /// Evidence-backed payload bytes for this session.
+    pub potential_bytes: u64,
+    /// Whether the existing relationship rules allow cleanup.
+    pub eligible: bool,
+    /// Why the session is not selectable.
+    pub reason: Option<String>,
+    /// Child/fork sessions removed together with this one (native
+    /// OpenCode deletes the whole family). Empty for a leaf session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_ids: Vec<String>,
+}
+
+/// One project and its conversations.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectInfo {
+    /// Project id.
+    pub id: String,
+    /// Project name.
+    pub name: String,
+    /// Sessions in this project.
+    pub sessions: Vec<SessionInfo>,
+    /// Eligible sessions.
+    pub eligible_sessions: usize,
+    /// Evidence-backed bytes of eligible sessions.
+    pub potential_bytes: u64,
+}
+
+/// Read-only project analysis.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectAnalysis {
+    /// Database path.
+    pub database_path: String,
+    /// Access/safety probe at analysis time.
+    pub access: AccessReport,
+    /// Database file bytes.
+    pub database_bytes: u64,
+    /// WAL sidecar bytes (0 when absent).
+    pub wal_bytes: u64,
+    /// SHM sidecar bytes (0 when absent).
+    pub shm_bytes: u64,
+    /// Freelist bytes reclaimable by VACUUM (measured when the
+    /// database could be introspected read-only; 0 otherwise).
+    pub freelist_bytes: u64,
+    /// Projects with sessions.
+    pub projects: Vec<ProjectInfo>,
+    /// Total sessions considered.
+    pub sessions: usize,
+    /// Total sessions present, when read-only introspection succeeded
+    /// (populated even when mutation is unsafe; 0 when unavailable).
+    pub sessions_total: usize,
+}
+
+/// Freelist bytes (freelist pages × page size) on an open connection.
+fn freelist_bytes(connection: &Connection) -> u64 {
+    let page_size: i64 = connection
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .unwrap_or(0);
+    let freelist: i64 = connection
+        .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+        .unwrap_or(0);
+    u64::try_from(freelist.max(0))
+        .unwrap_or(0)
+        .saturating_mul(u64::try_from(page_size.max(0)).unwrap_or(0))
+}
+
+/// Best-effort read-only counts (freelist bytes, session total) for a
+/// database that must not be mutated right now. Any failure yields
+/// zeros — unknown is reported as unavailable, never invented.
+fn introspect_counts(database: &Path) -> (u64, usize) {
+    let Ok(connection) = open_readonly(database) else {
+        return (0, 0);
+    };
+    let freelist = freelist_bytes(&connection);
+    let has_sessions_table = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'session_v2'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .is_ok_and(|count| count > 0);
+    let sessions_total = if has_sessions_table {
+        connection
+            .query_row("SELECT COUNT(*) FROM session_v2", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .ok()
+            .and_then(|count| usize::try_from(count.max(0)).ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    (freelist, sessions_total)
+}
+
+/// Raw session row used while building the analysis (module level so
+/// the function body starts with statements).
+#[derive(Debug)]
+struct RawSession {
+    id: String,
+    project_id: String,
+    title: String,
+    last_activity: i64,
+    parent_id: Option<String>,
+    fork_session_id: Option<String>,
+}
+
+/// Read-only project/session analysis for the guided `OpenCode` cleanup flow.
+///
+/// # Errors
+///
+/// Returns [`SqliteError`] when the database is missing, unsupported, corrupt,
+/// or cannot be read safely.
+#[allow(clippy::too_many_lines)] // one ordered read-only analysis
+pub fn analyze_projects(
+    database: &Path,
+    probe: &dyn SafetyProbe,
+) -> Result<ProjectAnalysis, SqliteError> {
+    let files = DatabaseFiles::new(database.to_path_buf());
+    if !files.database.is_file() {
+        return Err(SqliteError::Missing(files.database));
+    }
+    let metadata =
+        std::fs::symlink_metadata(&files.database).map_err(|source| SqliteError::Io {
+            path: files.database.clone(),
+            source,
+        })?;
+    if metadata.file_type().is_symlink() {
+        return Err(SqliteError::Rejected(
+            "database path is a symlink; refusing to inspect it".to_owned(),
+        ));
+    }
+    let access = probe.check(&files.database);
+    if !access.safe_for_mutation() {
+        // Still explain the storage honestly: sidecar sizes, freelist
+        // and session totals via best-effort read-only introspection
+        // (no mutation, no project listing).
+        let (freelist_bytes, sessions_total) = introspect_counts(&files.database);
+        return Ok(ProjectAnalysis {
+            database_path: files.database.display().to_string(),
+            access,
+            database_bytes: DatabaseFiles::size(&files.database),
+            wal_bytes: DatabaseFiles::size(&files.wal),
+            shm_bytes: DatabaseFiles::size(&files.shm),
+            freelist_bytes,
+            projects: Vec::new(),
+            sessions: 0,
+            sessions_total,
+        });
+    }
+    let connection = open_readonly(&files.database)?;
+    schema::validate(&connection).map_err(SqliteError::Schema)?;
+    let integrity = verify_connection(&connection)?;
+    if !integrity.ok {
+        return Err(SqliteError::Verification(format!(
+            "database integrity check failed: {}",
+            integrity.status
+        )));
+    }
+    if integrity.foreign_key_violations > 0 {
+        return Err(SqliteError::Verification(format!(
+            "database has {} foreign-key violation(s)",
+            integrity.foreign_key_violations
+        )));
+    }
+
+    let mut sizes: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for table in ["session_message", "session_part"] {
+        let sql = format!(
+            "SELECT session_id, COALESCE(SUM(LENGTH(data)), 0) FROM {table} \
+             WHERE session_id IS NOT NULL GROUP BY session_id"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (id, bytes) = row?;
+            let entry = sizes.entry(id).or_insert(0);
+            *entry = entry.saturating_add(u64::try_from(bytes.max(0)).unwrap_or(0));
+        }
+    }
+
+    let mut project_names: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    {
+        let mut statement = connection
+            .prepare("SELECT id, COALESCE(NULLIF(name, ''), worktree, 'Project') FROM project")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, name) = row?;
+            project_names.insert(id, name);
+        }
+    }
+
+    let mut raw: Vec<RawSession> = Vec::new();
+    {
+        let mut statement = connection.prepare(
+            "SELECT id, project_id, COALESCE(NULLIF(title, ''), 'Conversation'), \
+             COALESCE(time_updated, 0), parent_id, fork_session_id FROM session_v2",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(RawSession {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                title: row.get(2)?,
+                last_activity: row.get(3)?,
+                parent_id: row.get(4)?,
+                fork_session_id: row.get(5)?,
+            })
+        })?;
+        for row in rows {
+            raw.push(row?);
+        }
+    }
+    // Children/fork descendants per session, so a preview can show what a
+    // family deletion removes and evaluation can treat them as approved
+    // together (native OpenCode deletes the whole family).
+    let mut descendants: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for parent in raw.iter().filter_map(|session| {
+        session
+            .parent_id
+            .clone()
+            .or(session.fork_session_id.clone())
+    }) {
+        descendants.entry(parent).or_default();
+    }
+    for session in &raw {
+        let parent = session
+            .parent_id
+            .clone()
+            .or_else(|| session.fork_session_id.clone());
+        if let Some(parent) = parent {
+            descendants
+                .entry(parent)
+                .or_default()
+                .push(session.id.clone());
+        }
+    }
+    let family_of = |id: &str| -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stack = vec![id.to_owned()];
+        while let Some(current) = stack.pop() {
+            if let Some(children) = descendants.get(&current) {
+                for child in children {
+                    if seen.insert(child.clone()) {
+                        stack.push(child.clone());
+                    }
+                }
+            }
+        }
+        seen.into_iter().collect()
+    };
+    let sizes_by_id: std::collections::BTreeMap<&str, u64> = sizes
+        .iter()
+        .map(|(id, bytes)| (id.as_str(), *bytes))
+        .collect();
+
+    let mut projects: std::collections::BTreeMap<String, Vec<SessionInfo>> =
+        std::collections::BTreeMap::new();
+    let mut total_sessions = 0_usize;
+    for session in &raw {
+        total_sessions = total_sessions.saturating_add(1);
+        let child_ids = family_of(&session.id);
+        let mut allowed = child_ids.clone();
+        allowed.push(session.id.clone());
+        let blocks = relationship_blocks(&connection, std::slice::from_ref(&session.id), &allowed)?;
+        let eligible = blocks.is_empty();
+        let reason = if eligible {
+            None
+        } else {
+            Some(blocks.join(" "))
+        };
+        // Own payload only; the UI adds children so a selected family is
+        // never double-counted.
+        let potential_bytes = sizes_by_id.get(session.id.as_str()).copied().unwrap_or(0);
+        projects
+            .entry(session.project_id.clone())
+            .or_default()
+            .push(SessionInfo {
+                potential_bytes,
+                id: session.id.clone(),
+                title: session.title.clone(),
+                last_activity_unix_ms: session.last_activity,
+                eligible,
+                reason,
+                child_ids,
+            });
+    }
+
+    let mut result = Vec::new();
+    for (project_id, mut sessions) in projects {
+        sessions.sort_by(|left, right| {
+            right
+                .potential_bytes
+                .cmp(&left.potential_bytes)
+                .then_with(|| right.last_activity_unix_ms.cmp(&left.last_activity_unix_ms))
+        });
+        let eligible_sessions = sessions.iter().filter(|session| session.eligible).count();
+        let potential_bytes = sessions
+            .iter()
+            .filter(|session| session.eligible)
+            .map(|session| session.potential_bytes)
+            .sum();
+        result.push(ProjectInfo {
+            name: project_names
+                .get(&project_id)
+                .cloned()
+                .unwrap_or_else(|| "Other projects".to_owned()),
+            id: project_id,
+            sessions,
+            eligible_sessions,
+            potential_bytes,
+        });
+    }
+    result.sort_by_key(|project| std::cmp::Reverse(project.potential_bytes));
+
+    Ok(ProjectAnalysis {
+        database_path: files.database.display().to_string(),
+        access,
+        database_bytes: DatabaseFiles::size(&files.database),
+        wal_bytes: DatabaseFiles::size(&files.wal),
+        shm_bytes: DatabaseFiles::size(&files.shm),
+        freelist_bytes: freelist_bytes(&connection),
+        sessions_total: total_sessions,
+        projects: result,
+        sessions: total_sessions,
+    })
+}
+
 /// Build a read-only plan for the requested sessions.
 ///
 /// # Errors
@@ -170,16 +511,28 @@ pub fn plan_cleanup(
         )));
     }
 
-    let existing = selected_existing(&connection, &sessions)?;
-    if existing != u64::try_from(sessions.len()).unwrap_or(u64::MAX) {
-        return Err(SqliteError::Rejected(
-            "one or more selected sessions do not exist in session_v2".to_owned(),
-        ));
-    }
-
-    let counts = selected_counts(&connection, &sessions)?;
-    let estimated_payload_bytes = payload_bytes(&connection, &sessions)?;
-    let blocked_reasons = relationship_blocks(&connection, &sessions)?;
+    let (counts, estimated_payload_bytes, blocked_reasons) = if sessions.is_empty() {
+        (
+            COUNTED_TABLES
+                .iter()
+                .map(|table| ((*table).to_owned(), 0))
+                .collect::<Vec<(String, u64)>>(),
+            0,
+            Vec::new(),
+        )
+    } else {
+        let existing = selected_existing(&connection, &sessions)?;
+        if existing != u64::try_from(sessions.len()).unwrap_or(u64::MAX) {
+            return Err(SqliteError::Rejected(
+                "one or more selected sessions do not exist in session_v2".to_owned(),
+            ));
+        }
+        (
+            selected_counts(&connection, &sessions)?,
+            payload_bytes(&connection, &sessions)?,
+            relationship_blocks(&connection, &sessions, &sessions)?,
+        )
+    };
     let page_size: i64 = connection
         .query_row("PRAGMA page_size", [], |row| row.get(0))
         .unwrap_or(0);
@@ -225,6 +578,11 @@ pub fn cleanup(
         ));
     }
 
+    if sessions.is_empty() && !request.vacuum {
+        return Err(SqliteError::Rejected(
+            "select at least one session, or enable database optimisation".to_owned(),
+        ));
+    }
     let plan = plan_cleanup(&request.database_path, &sessions, probe)?;
     if !plan.blocked_reasons.is_empty() {
         return Err(SqliteError::Rejected(plan.blocked_reasons.join("; ")));
@@ -509,11 +867,8 @@ pub fn cleanup(
 }
 
 fn validate_sessions(session_ids: &[String]) -> Result<Vec<String>, SqliteError> {
-    if session_ids.is_empty() {
-        return Err(SqliteError::Rejected(
-            "at least one session id is required".to_owned(),
-        ));
-    }
+    // Empty is valid only for VACUUM-only optimisation; `cleanup`
+    // rejects empty-without-vacuum before doing any work.
     if session_ids.len() > MAX_SESSIONS {
         return Err(SqliteError::Rejected(format!(
             "at most {MAX_SESSIONS} sessions may be cleaned in one operation"
@@ -632,12 +987,21 @@ fn payload_bytes(connection: &Connection, sessions: &[String]) -> Result<u64, Sq
     Ok(total)
 }
 
+/// Relationships that block deleting `sessions`.
+///
+/// `allowed` is the complete set that will be removed together with them
+/// (the selected sessions plus every descendant that native OpenCode
+/// would also delete). Children inside `allowed` are not a block; a
+/// child outside it is. External references (automation, jobs) always
+/// block.
 fn relationship_blocks(
     connection: &Connection,
     sessions: &[String],
+    allowed: &[String],
 ) -> Result<Vec<String>, SqliteError> {
     let mut blocks = Vec::new();
     let marks = placeholders(sessions.len());
+    let allowed_marks = placeholders(allowed.len());
     let repeated = |times: usize| {
         let mut values = Vec::with_capacity(sessions.len() * times);
         for _ in 0..times {
@@ -648,22 +1012,29 @@ fn relationship_blocks(
 
     let v2_children: i64 = connection.query_row(
         &format!(
-            "SELECT COUNT(*) FROM session_v2 WHERE (parent_id IN ({marks}) OR fork_session_id IN ({marks})) AND id NOT IN ({marks})"
+            "SELECT COUNT(*) FROM session_v2 WHERE \
+             (parent_id IN ({marks}) OR fork_session_id IN ({marks})) \
+             AND id NOT IN ({allowed_marks})"
         ),
-        params_from_iter(repeated(3)),
+        params_from_iter(
+            repeated(2)
+                .into_iter()
+                .chain(allowed.iter().map(String::as_str)),
+        ),
         |row| row.get(0),
     )?;
     if v2_children > 0 {
         blocks.push(format!(
-            "{v2_children} child/fork session(s) outside the approved set reference a selected session"
+            "{v2_children} child session(s) outside the approved set reference a selected session; \
+             select them too so a family is removed completely"
         ));
     }
 
     let v1_children: i64 = connection.query_row(
         &format!(
-            "SELECT COUNT(*) FROM session WHERE parent_id IN ({marks}) AND id NOT IN ({marks})"
+            "SELECT COUNT(*) FROM session WHERE parent_id IN ({marks}) AND id NOT IN ({allowed_marks})"
         ),
-        params_from_iter(repeated(2)),
+        params_from_iter(repeated(1).into_iter().chain(allowed.iter().map(String::as_str))),
         |row| row.get(0),
     )?;
     if v1_children > 0 {
@@ -725,7 +1096,29 @@ fn delete_selected(
         transaction.execute("DELETE FROM session WHERE id = ?1", [session])?;
         transaction.execute("DELETE FROM session_v2 WHERE id = ?1", [session])?;
     }
+    // Blob payloads are content-addressed and may be shared by several
+    // sessions. Deleting `blob_ref` rows (cascade) leaves the payload
+    // behind, so the database never shrinks by the measured file/image
+    // bytes. Collect blobs that no remaining reference can reach, which
+    // is exactly what OpenCode's native session delete does. Shared
+    // blobs referenced by surviving sessions are never touched.
+    transaction.execute(
+        "DELETE FROM blob WHERE hash NOT IN (SELECT DISTINCT hash FROM blob_ref)",
+        [],
+    )?;
     Ok(())
+}
+
+/// Blobs that no `blob_ref` reaches. Must be zero after a committed
+/// cleanup: an unreachable blob is wasted space this operation promised
+/// to reclaim.
+fn orphan_blob_count(connection: &Connection) -> Result<u64, SqliteError> {
+    let count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM blob WHERE hash NOT IN (SELECT DISTINCT hash FROM blob_ref)",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(count.max(0)).unwrap_or(0))
 }
 
 fn verify_after_delete(
@@ -753,6 +1146,12 @@ fn verify_after_delete(
         return Err(SqliteError::Verification(
             "selected sessions remain after cleanup".to_owned(),
         ));
+    }
+    let orphans = orphan_blob_count(transaction)?;
+    if orphans != 0 {
+        return Err(SqliteError::Verification(format!(
+            "{orphans} unreachable blob payload(s) remain after cleanup"
+        )));
     }
     let integrity = verify_connection(transaction)?;
     if !integrity.ok {

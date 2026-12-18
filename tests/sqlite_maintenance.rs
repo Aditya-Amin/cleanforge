@@ -241,6 +241,156 @@ fn insert_session_payload(connection: &Connection, session: &str, ordinal: i64) 
 }
 
 #[test]
+fn analyze_projects_blocks_automation_message_links() {
+    let fixture = Fixture::new();
+    {
+        let connection = Connection::open(&fixture.database).expect("open");
+        connection
+            .execute(
+                "INSERT INTO automation (id, project_id, directory, name, trigger, tz, \
+                 action, status, run_count, failures, time_created, time_updated, last_message_id) \
+                 VALUES ('a1', 'p1', '/work', 'automation', 'trigger', 'UTC', \
+                 'action', 'active', 0, 0, 1, 1, 's1-msg')",
+                [],
+            )
+            .expect("automation");
+    }
+    let analysis = sqlite::analyze_projects(&fixture.database, &InactiveProbe).expect("analysis");
+    let project = &analysis.projects[0];
+    let blocked = project
+        .sessions
+        .iter()
+        .find(|session| session.id == "s1")
+        .expect("s1");
+    assert!(!blocked.eligible);
+    assert!(
+        blocked
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("automation")),
+        "{:?}",
+        blocked.reason
+    );
+    let allowed = project
+        .sessions
+        .iter()
+        .find(|session| session.id == "s2")
+        .expect("s2");
+    assert!(allowed.eligible);
+    assert_eq!(project.eligible_sessions, 1);
+}
+
+#[test]
+fn analyze_projects_blocks_legacy_children_and_jobs() {
+    let fixture = Fixture::new();
+    {
+        let connection = Connection::open(&fixture.database).expect("open");
+        insert_v1_session(&connection, "s3");
+        insert_v2_session(&connection, "s3", Some("s1"));
+        connection
+            .execute("UPDATE session SET parent_id = 's1' WHERE id = 's3'", [])
+            .expect("legacy parent");
+        connection
+            .execute(
+                "INSERT INTO job (id, session_id, kind, status, recovery, time_created, time_updated) \
+                 VALUES ('j1', 's2', 'kind', 'pending', '', 1, 1)",
+                [],
+            )
+            .expect("job");
+    }
+    let analysis = sqlite::analyze_projects(&fixture.database, &InactiveProbe).expect("analysis");
+    let project = &analysis.projects[0];
+    let s1 = project
+        .sessions
+        .iter()
+        .find(|session| session.id == "s1")
+        .expect("s1");
+    // P15/B6: a parent is selectable together with its child (OpenCode
+    // deletes the family); the legacy child is part of the allowed set.
+    assert!(s1.eligible, "parent is eligible with its child included");
+    assert_eq!(s1.child_ids, vec!["s3".to_owned()]);
+    let s2 = project
+        .sessions
+        .iter()
+        .find(|session| session.id == "s2")
+        .expect("s2");
+    assert!(!s2.eligible, "job reference must block");
+    assert!(
+        s2.reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("job")),
+        "{:?}",
+        s2.reason
+    );
+    assert_eq!(project.eligible_sessions, 2, "s1 family + s3");
+}
+
+#[test]
+fn analyze_projects_groups_sessions_and_sizes() {
+    let fixture = Fixture::new();
+    let analysis = sqlite::analyze_projects(&fixture.database, &InactiveProbe).expect("analysis");
+    assert!(analysis.access.safe_for_mutation());
+    assert_eq!(analysis.sessions, 2);
+    assert_eq!(analysis.projects.len(), 1);
+    let project = &analysis.projects[0];
+    assert_eq!(project.eligible_sessions, 2);
+    assert_eq!(project.sessions.len(), 2);
+    assert!(project.potential_bytes > 0);
+    assert_eq!(
+        project.potential_bytes,
+        project
+            .sessions
+            .iter()
+            .map(|session| session.potential_bytes)
+            .sum::<u64>()
+    );
+}
+
+#[test]
+fn analyze_projects_blocks_when_opencode_is_active() {
+    let fixture = Fixture::new();
+    let before = fixture.count("SELECT COUNT(*) FROM session_v2");
+    let analysis = sqlite::analyze_projects(&fixture.database, &ActiveProbe).expect("analysis");
+    assert!(analysis.access.active);
+    assert!(analysis.projects.is_empty());
+    assert_eq!(analysis.sessions, 0);
+    let after = fixture.count("SELECT COUNT(*) FROM session_v2");
+    assert_eq!(before, after, "analysis must not mutate the database");
+}
+
+#[test]
+fn analyze_projects_marks_parents_eligible_with_their_children() {
+    // P15/B6 replaced the old rule that made every parent permanently
+    // ineligible. Native OpenCode deletes a session and its children,
+    // so a parent is selectable when its whole family is approved; the
+    // preview must name the children. The invariant that survives is
+    // "no partially approved family is ever planned" (see
+    // cleanup_refuses_a_child_session_outside_the_approved_set).
+    let fixture = Fixture::new();
+    {
+        let connection = Connection::open(&fixture.database).expect("open");
+        insert_v2_session(&connection, "s3", Some("s1"));
+    }
+    let analysis = sqlite::analyze_projects(&fixture.database, &InactiveProbe).expect("analysis");
+    let project = &analysis.projects[0];
+    let parent = project
+        .sessions
+        .iter()
+        .find(|session| session.id == "s1")
+        .expect("s1");
+    assert!(parent.eligible);
+    assert_eq!(parent.child_ids, vec!["s3".to_owned()]);
+    assert_eq!(project.eligible_sessions, 3);
+    let child = project
+        .sessions
+        .iter()
+        .find(|session| session.id == "s3")
+        .expect("s3");
+    assert!(child.eligible);
+    assert_eq!(child.child_ids.len(), 0);
+}
+
+#[test]
 fn supported_schema_validates() {
     let fixture = Fixture::new();
     let connection = Connection::open(&fixture.database).expect("open");
@@ -266,6 +416,22 @@ fn schema_fails_closed_on_a_missing_migration() {
 }
 
 #[test]
+fn schema_drift_message_names_the_supported_version_plainly() {
+    let fixture = Fixture::new();
+    let connection = Connection::open(&fixture.database).expect("open");
+    connection
+        .execute(
+            "INSERT INTO migration (id, time_completed) VALUES ('20990101000000_future', 1)",
+            [],
+        )
+        .expect("future migration");
+    let error = schema::validate(&connection).expect_err("must reject a newer schema");
+    assert!(error.contains("2.4.2"), "{error}");
+    assert!(error.contains("Nothing was changed"), "{error}");
+    assert!(error.contains("20990101000000_future"), "{error}");
+}
+
+#[test]
 fn schema_fails_closed_on_a_trigger() {
     let fixture = Fixture::new();
     let connection = Connection::open(&fixture.database).expect("open");
@@ -274,6 +440,75 @@ fn schema_fails_closed_on_a_trigger() {
         .expect("trigger");
     let error = schema::validate(&connection).expect_err("must reject");
     assert!(error.contains("trigger"));
+}
+
+#[test]
+fn every_session_relationship_is_classified() {
+    // A1 coverage: every table in the validated schema that can point at
+    // a session must be either deleted by CleanForge or explicitly
+    // preserved *and checked* for external references.
+    let fixture = Fixture::new();
+    let connection = Connection::open(&fixture.database).expect("open");
+    let mut statement = connection
+        .prepare(
+            "SELECT DISTINCT m.name, p.name FROM sqlite_master m \
+             JOIN pragma_table_info(m.name) p \
+             WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' \
+             AND (p.name LIKE '%session_id' OR p.name IN ('parent_id','fork_session_id'))",
+        )
+        .expect("query");
+    let rows: Vec<(String, String)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("rows")
+        .map(|row| row.expect("row"))
+        .collect();
+    assert_ne!(rows.len(), 0);
+    // Tables preserved on purpose: they are either shared parents (blob)
+    // or are checked by `relationship_blocks` and block deletion when
+    // they reference a selected session.
+    let preserved = ["automation", "job", "blob"];
+    for (table, column) in rows {
+        if preserved.contains(&table.as_str()) {
+            continue;
+        }
+        assert!(
+            schema::DELETED_TABLES.contains(&table.as_str()),
+            "{table}.{column} can reference a session but is neither deleted nor \
+             in the checked-preserved list"
+        );
+    }
+    // Every declared deleted table exists in the validated schema.
+    for table in schema::DELETED_TABLES {
+        let exists: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(exists, 1, "deleted table {table} must exist");
+    }
+}
+
+#[test]
+fn backup_warning_reports_the_same_physical_drive() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let database = dir.path().join("opencode.db");
+    std::fs::write(&database, b"x").expect("db");
+    let backup = dir.path().join("backup");
+    std::fs::create_dir_all(&backup).expect("backup dir");
+    match sqlite::same_physical_disk(&database, &backup) {
+        Some(same) => {
+            assert!(same, "two paths in one temp dir share a disk");
+            let warning = sqlite::same_disk_warning(&database, &backup).expect("warning");
+            assert!(warning.contains("same drive"), "{warning}");
+        }
+        None => {
+            // /sys/dev/block is unavailable (e.g. some containers); the
+            // helper must then stay silent rather than guess.
+            assert!(sqlite::same_disk_warning(&database, &backup).is_none());
+        }
+    }
 }
 
 #[test]
@@ -454,6 +689,59 @@ fn cleanup_deletes_only_the_approved_session() {
     assert_eq!(statuses[0].phase, OperationPhase::Completed);
     assert_eq!(statuses[0].recovery, sqlite::RecoveryState::Completed);
     assert_eq!(statuses[0].selected_sessions_remaining, Some(0));
+
+    // Blob payloads: the deleted session's blob is unreachable and must be
+    // collected (this is what actually shrinks the database); the
+    // surviving session's blob stays.
+    assert_eq!(
+        fixture.count("SELECT COUNT(*) FROM blob WHERE hash = 'hash-s1'"),
+        0,
+        "orphaned blob must be removed so space is actually reclaimable"
+    );
+    assert_eq!(
+        fixture.count("SELECT COUNT(*) FROM blob WHERE hash = 'hash-s2'"),
+        1,
+        "shared/surviving blob must never be removed"
+    );
+    assert_eq!(
+        fixture.count(
+            "SELECT COUNT(*) FROM blob WHERE hash NOT IN (SELECT DISTINCT hash FROM blob_ref)"
+        ),
+        0,
+        "no unreachable blob payloads may remain"
+    );
+}
+
+#[test]
+fn cleanup_keeps_a_blob_shared_with_the_surviving_session() {
+    let fixture = Fixture::new();
+    // Reference s2's blob from s1 as well: it is still reachable after
+    // s1 is deleted and must survive the orphan collection.
+    {
+        let connection = Connection::open(&fixture.database).expect("open");
+        connection
+            .execute(
+                "INSERT INTO blob_ref (session_id, message_id, hash, seq) \
+                 VALUES ('s1', 's1-sm', 'hash-s2', 1)",
+                [],
+            )
+            .expect("shared ref");
+    }
+    sqlite::cleanup(
+        &InactiveProbe,
+        &fixture.metadata,
+        &fixture.request("s1", &["s1"], false),
+    )
+    .expect("cleanup");
+    assert_eq!(
+        fixture.count("SELECT COUNT(*) FROM blob WHERE hash = 'hash-s2'"),
+        1,
+        "a blob still referenced by the surviving session must survive"
+    );
+    assert_eq!(
+        fixture.count("SELECT COUNT(*) FROM blob_ref WHERE session_id = 's1'"),
+        0
+    );
 }
 
 #[test]
@@ -498,6 +786,69 @@ fn cleanup_refuses_a_child_session_outside_the_approved_set() {
         fixture.count("SELECT COUNT(*) FROM event WHERE aggregate_id = 's1'"),
         1
     );
+}
+
+/// Reports inactive for the first `inactive_calls` checks, then active —
+/// simulating OpenCode restarting after the close but before the write.
+struct RespawnProbe {
+    calls: std::sync::atomic::AtomicUsize,
+    inactive_calls: usize,
+}
+
+impl SafetyProbe for RespawnProbe {
+    fn check(&self, _db_path: &Path) -> AccessReport {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if call < self.inactive_calls {
+            AccessReport::default()
+        } else {
+            AccessReport {
+                active: true,
+                opencode_running: true,
+                processes: vec![sqlite::ProcessInfo {
+                    pid: 4242,
+                    name: "opencode".to_owned(),
+                    start_time: 1,
+                    exe: None,
+                    holds_database: true,
+                    is_opencode: true,
+                }],
+                reasons: vec!["process 4242 has an open handle".to_owned()],
+                ..AccessReport::default()
+            }
+        }
+    }
+}
+
+#[test]
+fn respawned_opencode_between_close_and_write_keeps_the_backup_and_deletes_nothing() {
+    let fixture = Fixture::new();
+    let before = fixture.count("SELECT COUNT(*) FROM session_v2");
+    // Plan sees it closed; the final pre-transaction check sees it back.
+    let probe = RespawnProbe {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        inactive_calls: 2,
+    };
+    let error = sqlite::cleanup(
+        &probe,
+        &fixture.metadata,
+        &fixture.request("s1", &["s1"], false),
+    )
+    .expect_err("a respawned OpenCode must abort the write");
+    assert!(
+        error.to_string().contains("in use")
+            || error.to_string().contains("active")
+            || error.to_string().contains("changed after backup"),
+        "{error}"
+    );
+    assert_eq!(
+        fixture.count("SELECT COUNT(*) FROM session_v2"),
+        before,
+        "nothing may be deleted when OpenCode comes back"
+    );
+    // The verified backup exists for recovery even though nothing changed.
+    let statuses = sqlite::status(&fixture.metadata).expect("status");
+    assert_eq!(statuses.len(), 1);
+    assert!(statuses[0].backup.is_some(), "backup retained for recovery");
 }
 
 #[test]
@@ -734,4 +1085,196 @@ fn non_utf8_database_paths_are_rejected_instead_of_misreported() {
     let path = fixture.database_dir.join(name);
     let error = sqlite::inspect(&path, &InactiveProbe).expect_err("must reject");
     assert!(matches!(error, sqlite::SqliteError::Rejected(_)));
+}
+
+/// A lock left on the database blocks the probe and clears once released.
+#[test]
+fn probe_reports_a_leftover_lock_and_clears_after_release() {
+    let fixture = Fixture::new();
+
+    let connection = Connection::open(&fixture.database).expect("open");
+    connection.execute_batch("BEGIN EXCLUSIVE;").expect("begin");
+    connection
+        .execute("UPDATE project SET time_updated = 2", [])
+        .expect("write while exclusive");
+
+    let held = sqlite::proc::check(&fixture.database);
+    assert!(held.active, "an exclusive lock must block: {held:?}");
+    assert!(!held.locks.is_empty(), "the lock must be listed: {held:?}");
+    assert!(
+        held.reasons
+            .iter()
+            .any(|reason| reason.contains("SQLite lock held")),
+        "{:?}",
+        held.reasons
+    );
+    assert!(!held.safe_for_mutation());
+
+    drop(connection);
+
+    let released = sqlite::proc::check(&fixture.database);
+    assert!(
+        released.locks.is_empty(),
+        "the leftover lock must be gone: {released:?}"
+    );
+    assert!(!released.journal_present, "{released:?}");
+    assert!(
+        !released
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("SQLite lock held")),
+        "{:?}",
+        released.reasons
+    );
+    // On a machine with no `OpenCode` process the recheck is fully clean.
+    if !released.opencode_running {
+        assert!(released.safe_for_mutation(), "{released:?}");
+    }
+}
+
+/// A background process holding the database open blocks the probe.
+#[test]
+fn probe_reports_a_handle_held_by_another_process() {
+    let fixture = Fixture::new();
+    let path = fixture.database.to_string_lossy().into_owned();
+
+    let mut holder = std::process::Command::new("sh")
+        .arg("-c")
+        // `exec sleep` keeps the inherited descriptor open in the process we
+        // kill, so releasing it really closes the handle.
+        .arg("exec 9< \"$1\"; exec sleep 15")
+        .arg("sh")
+        .arg(&path)
+        .spawn()
+        .expect("spawn handle holder");
+
+    let mut observed = None;
+    for _ in 0..150 {
+        let report = sqlite::proc::check(&fixture.database);
+        if report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("open handle"))
+        {
+            observed = Some(report);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let held = observed.expect("the holder process must be detected");
+    assert!(held.active, "{held:?}");
+    assert!(!held.safe_for_mutation(), "{held:?}");
+
+    let _ = holder.kill();
+    let _ = holder.wait();
+
+    let mut cleared = None;
+    for _ in 0..150 {
+        let report = sqlite::proc::check(&fixture.database);
+        if !report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("open handle"))
+        {
+            cleared = Some(report);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let released = cleared.expect("the handle must be released");
+    assert!(
+        !released
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("open handle")),
+        "{released:?}"
+    );
+}
+
+#[test]
+fn analyze_when_active_still_measures_sizes_and_sessions() {
+    let fixture = Fixture::new();
+    let analysis = sqlite::analyze_projects(&fixture.database, &ActiveProbe).expect("analysis");
+    assert!(analysis.access.active);
+    assert!(analysis.projects.is_empty());
+    assert_eq!(
+        analysis.sessions, 0,
+        "cleanup consideration stays zero while active"
+    );
+    assert_eq!(analysis.sessions_total, 2, "read-only count still measured");
+    assert!(analysis.database_bytes > 0);
+    // Fresh fixture has no freelist; the field is measured, not invented.
+    assert_eq!(analysis.freelist_bytes, 0);
+}
+
+#[test]
+fn analyze_reports_freelist_after_deletes_without_vacuum() {
+    let fixture = Fixture::new();
+    {
+        let connection = Connection::open(&fixture.database).expect("open");
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS filler (data TEXT); \
+                 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 200) \
+                 INSERT INTO filler SELECT printf('%.*c', 8192, 'x') FROM c; \
+                 DELETE FROM filler;",
+            )
+            .expect("churn freelist");
+    }
+    let analysis = sqlite::analyze_projects(&fixture.database, &InactiveProbe).expect("analysis");
+    assert!(
+        analysis.freelist_bytes > 0,
+        "freelist bytes measured: {}",
+        analysis.freelist_bytes
+    );
+    assert_eq!(analysis.sessions_total, 2);
+}
+
+#[test]
+fn vacuum_only_cleanup_reclaims_freelist_without_touching_sessions() {
+    let fixture = Fixture::new();
+    {
+        let connection = Connection::open(&fixture.database).expect("open");
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS filler (data TEXT); \
+                 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 300) \
+                 INSERT INTO filler SELECT printf('%.*c', 8192, 'x') FROM c; \
+                 DELETE FROM filler;",
+            )
+            .expect("churn freelist");
+    }
+    let before = std::fs::metadata(&fixture.database).expect("meta").len();
+    let request = CleanupRequest {
+        database_path: fixture.database.clone(),
+        session_ids: Vec::new(),
+        approved_sessions: Vec::new(),
+        backup_dir: fixture.backup_dir.clone(),
+        vacuum: true,
+    };
+    let outcome =
+        sqlite::cleanup(&InactiveProbe, &fixture.metadata, &request).expect("vacuum-only cleanup");
+    assert!(outcome.completed);
+    assert!(outcome.vacuumed);
+    let after = std::fs::metadata(&fixture.database).expect("meta").len();
+    assert!(after < before, "database shrank: {before} -> {after}");
+    assert_eq!(
+        fixture.count("SELECT COUNT(*) FROM session_v2"),
+        2,
+        "no sessions removed by optimisation alone"
+    );
+}
+
+#[test]
+fn empty_cleanup_without_vacuum_is_rejected() {
+    let fixture = Fixture::new();
+    let request = CleanupRequest {
+        database_path: fixture.database.clone(),
+        session_ids: Vec::new(),
+        approved_sessions: Vec::new(),
+        backup_dir: fixture.backup_dir.clone(),
+        vacuum: false,
+    };
+    let outcome = sqlite::cleanup(&InactiveProbe, &fixture.metadata, &request);
+    assert!(outcome.is_err(), "empty without vacuum must be rejected");
 }

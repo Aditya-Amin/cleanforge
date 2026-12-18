@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
@@ -458,15 +458,14 @@ pub(crate) fn render(
     )));
 
     let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-    let top = area.height.saturating_sub(height) / 2;
-    let visible = height.min(area.height.saturating_sub(top));
+    let visible = height.min(area.height);
     let rect = Rect {
         x: area.x,
-        y: area.y + top,
+        y: area.y,
         width: area.width,
         height: visible,
     };
-    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Left), rect);
+    frame.render_widget(Paragraph::new(lines), rect);
 }
 
 #[cfg(test)]

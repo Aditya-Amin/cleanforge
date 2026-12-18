@@ -3,6 +3,7 @@
 const KIB: u64 = 1024;
 const MIB: u64 = KIB * 1024;
 const GIB: u64 = MIB * 1024;
+const TIB: u64 = GIB * 1024;
 
 /// Format a byte count for human-readable output.
 ///
@@ -19,8 +20,10 @@ pub fn format_bytes(bytes: u64) -> String {
         (KIB, "KiB")
     } else if bytes < GIB {
         (MIB, "MiB")
-    } else {
+    } else if bytes < TIB {
         (GIB, "GiB")
+    } else {
+        (TIB, "TiB")
     };
 
     let tenths = (u128::from(bytes) * 10 + u128::from(unit) / 2) / u128::from(unit);
@@ -57,8 +60,13 @@ mod tests {
     fn does_not_overflow_at_the_type_limit() {
         let formatted = format_bytes(u64::MAX);
         assert!(
-            formatted.ends_with(" GiB"),
+            formatted.ends_with(" TiB"),
             "unexpected output: {formatted}"
         );
+    }
+
+    #[test]
+    fn formats_terabytes() {
+        assert_eq!(format_bytes(2 * (1u64 << 40) + (1u64 << 39)), "2.5 TiB");
     }
 }

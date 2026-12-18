@@ -188,6 +188,7 @@ struct Counters {
     duplicate_allocated_missing: AtomicBool,
     errors: AtomicU64,
     symlinks_skipped: AtomicU64,
+    symlinks_escaping: AtomicU64,
     special_skipped: AtomicU64,
     mount_boundaries_skipped: AtomicU64,
     depth_limited: AtomicU64,
@@ -594,6 +595,24 @@ impl Engine<'_> {
                 self.counters
                     .symlinks_skipped
                     .fetch_add(1, Ordering::Relaxed);
+                // A symlink is never followed. If its target stays inside
+                // the scanned tree it moves with the tree and is recorded
+                // as an entry (so a changed target invalidates the
+                // fingerprint). Absolute or escaping targets make the
+                // tree non-self-contained and are counted separately.
+                match std::fs::read_link(&path) {
+                    Ok(target) if symlink_stays_inside(&self.request.root, &path, &target) => {
+                        if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+                            let size = u64::try_from(target.as_os_str().len()).unwrap_or(0);
+                            self.observe_sized(&path, EntryKind::Symlink, &metadata, size);
+                        }
+                    }
+                    _ => {
+                        self.counters
+                            .symlinks_escaping
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 continue;
             }
             #[cfg(windows)]
@@ -618,6 +637,12 @@ impl Engine<'_> {
                 self.counters
                     .special_skipped
                     .fetch_add(1, Ordering::Relaxed);
+                // Sockets/FIFOs/device nodes are never opened or followed.
+                // They move with the directory; record identity so a
+                // replaced entry invalidates the fingerprint.
+                if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+                    self.observe_sized(&path, EntryKind::Special, &metadata, 0);
+                }
             }
         }
     }
@@ -725,15 +750,20 @@ impl Engine<'_> {
     }
 
     fn observe(&self, path: &Path, kind: EntryKind, metadata: &std::fs::Metadata) {
+        let size = if kind == EntryKind::File {
+            metadata.len()
+        } else {
+            0
+        };
+        self.observe_sized(path, kind, metadata, size);
+    }
+
+    fn observe_sized(&self, path: &Path, kind: EntryKind, metadata: &std::fs::Metadata, size: u64) {
         if let Some(identity) = crate::platform::file_identity(metadata) {
             self.observer.observe(EntryMetadata {
                 path,
                 kind,
-                size: if kind == EntryKind::File {
-                    metadata.len()
-                } else {
-                    0
-                },
+                size,
                 device: identity.device,
                 inode: identity.inode,
                 modified_secs: identity.modified_secs,
@@ -999,6 +1029,7 @@ impl Engine<'_> {
             hardlink_tracking_truncated: self.hardlinks.truncated.load(Ordering::Relaxed),
             errors: self.counters.errors.load(Ordering::Relaxed),
             symlinks_skipped: self.counters.symlinks_skipped.load(Ordering::Relaxed),
+            symlinks_escaping: self.counters.symlinks_escaping.load(Ordering::Relaxed),
             special_skipped: self.counters.special_skipped.load(Ordering::Relaxed),
             mount_boundaries_skipped: self
                 .counters
@@ -1024,6 +1055,37 @@ impl Engine<'_> {
 
         summary
     }
+}
+
+/// Whether a symlink's target stays inside `root` without following it.
+///
+/// Absolute targets are allowed: moving the directory does not change
+/// them. Relative targets that lexically climb out of the tree are
+/// rejected, because their meaning would change once the directory is
+/// moved. The check is lexical: the link is never resolved on disk.
+#[must_use]
+fn symlink_stays_inside(root: &Path, link: &Path, target: &Path) -> bool {
+    use std::path::Component;
+    if target.is_absolute() {
+        return true;
+    }
+    let Some(parent) = link.parent() else {
+        return false;
+    };
+    let mut normalized = parent.to_path_buf();
+    for component in target.components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    normalized.starts_with(root)
 }
 
 #[cfg(test)]

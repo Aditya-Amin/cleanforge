@@ -34,6 +34,11 @@ pub enum EntryKind {
     File,
     /// A directory that was entered.
     Directory,
+    /// A symlink that was not followed. It is fingerprinted as an entry.
+    Symlink,
+    /// A socket, FIFO or device node. Never opened; fingerprinted by
+    /// identity only (it moves with its directory).
+    Special,
 }
 
 /// Metadata for one entry inside a scanned tree.

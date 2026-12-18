@@ -82,7 +82,7 @@ pub fn run(cli: &Cli) -> ExitCode {
         Command::Execute(args) => run_execute(&mut context, args, json),
         Command::Restore(args) => run_restore(&mut context, args, json),
         Command::Quarantine(args) => run_quarantine(&mut context, args, json),
-        Command::Recover => run_recover(&mut context, json),
+        Command::Recover(args) => run_recover(&mut context, args, json),
         Command::History => run_history(&mut context, json),
         Command::Sqlite(args) => run_sqlite(&mut context, args, json),
     }
@@ -306,6 +306,7 @@ fn run_restore(context: &mut AppContext, args: &commands::RestoreArgs, json: boo
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_quarantine(
     context: &mut AppContext,
     args: &commands::QuarantineArgs,
@@ -322,6 +323,10 @@ fn run_quarantine(
                 ExitCode::FAILURE
             }
         },
+        commands::QuarantineCommand::Audit => {
+            let report = crate::quarantine::audit_payloads(&context.quarantine_layout());
+            finish_with(output::emit_payload_audit(&report, json), ExitCode::SUCCESS)
+        }
         commands::QuarantineCommand::Inspect { operation_id } => {
             match context.quarantine_inspect(operation_id) {
                 Ok(operation) => finish_with(
@@ -342,11 +347,138 @@ fn run_quarantine(
                 }
             }
         }
+        commands::QuarantineCommand::Reservations => {
+            match context.quarantine_reservation_report() {
+                Ok(report) => finish_with(
+                    output::emit_reservation_report(&report, json),
+                    ExitCode::SUCCESS,
+                ),
+                Err(error) => {
+                    let _ignored = output::emit_error(&error, json);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        commands::QuarantineCommand::Reservation { reservation_id } => {
+            match context.quarantine_reservation(reservation_id) {
+                Ok(reservation) => finish_with(
+                    output::emit_reservation(&reservation, "quarantine reservation", json),
+                    ExitCode::SUCCESS,
+                ),
+                Err(error) => {
+                    let exit = if matches!(
+                        &error,
+                        crate::error::CleanforgeError::Quarantine(QuarantineError::NotFound(_))
+                    ) {
+                        ExitCode::from(EXIT_USAGE)
+                    } else {
+                        ExitCode::FAILURE
+                    };
+                    let _ignored = output::emit_error(&error, json);
+                    exit
+                }
+            }
+        }
+        commands::QuarantineCommand::ReleaseReservation {
+            reservation_id,
+            reason,
+        } => match context.release_quarantine_reservation(reservation_id, reason) {
+            Ok(reservation) => finish_with(
+                output::emit_reservation(&reservation, "quarantine release-reservation", json),
+                ExitCode::SUCCESS,
+            ),
+            Err(error) => {
+                let _ignored = output::emit_error(&error, json);
+                ExitCode::FAILURE
+            }
+        },
+        commands::QuarantineCommand::RequestReservationRecovery {
+            reservation_id,
+            snapshot,
+            reason,
+        } => {
+            match context.request_quarantine_reservation_recovery(reservation_id, snapshot, reason)
+            {
+                Ok(reservation) => finish_with(
+                    output::emit_reservation(
+                        &reservation,
+                        "quarantine request-reservation-recovery",
+                        json,
+                    ),
+                    ExitCode::SUCCESS,
+                ),
+                Err(error) => {
+                    let _ignored = output::emit_error(&error, json);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        commands::QuarantineCommand::ResolveReservationRecovery {
+            reservation_id,
+            snapshot,
+            reason,
+        } => {
+            match context.resolve_quarantine_reservation_recovery(reservation_id, snapshot, reason)
+            {
+                Ok(reservation) => finish_with(
+                    output::emit_reservation(
+                        &reservation,
+                        "quarantine resolve-reservation-recovery",
+                        json,
+                    ),
+                    ExitCode::SUCCESS,
+                ),
+                Err(error) => {
+                    let _ignored = output::emit_error(&error, json);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        commands::QuarantineCommand::Permissions => match context.quarantine_permission_report() {
+            Ok(report) => finish_with(
+                output::emit_permission_report(&report, json),
+                ExitCode::SUCCESS,
+            ),
+            Err(error) => {
+                let _ignored = output::emit_error(&error, json);
+                ExitCode::FAILURE
+            }
+        },
+        commands::QuarantineCommand::ReservationRetention => {
+            match context.preview_quarantine_reservation_compaction() {
+                Ok(plan) => finish_with(
+                    output::emit_reservation_compaction_plan(&plan, json),
+                    ExitCode::SUCCESS,
+                ),
+                Err(error) => {
+                    let _ignored = output::emit_error(&error, json);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        commands::QuarantineCommand::CompactReservations { approve, reason } => {
+            match context.compact_quarantine_reservations(approve, reason) {
+                Ok(outcome) => finish_with(
+                    output::emit_reservation_compaction_outcome(&outcome, json),
+                    ExitCode::SUCCESS,
+                ),
+                Err(error) => {
+                    let _ignored = output::emit_error(&error, json);
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }
 
-fn run_recover(context: &mut AppContext, json: bool) -> ExitCode {
-    match context.recover_quarantine() {
+fn run_recover(context: &mut AppContext, args: &commands::RecoverArgs, json: bool) -> ExitCode {
+    let result = match (&args.approve, &args.snapshot) {
+        (Some(operation_id), Some(snapshot)) => {
+            context.reconcile_recovery_operation(operation_id, snapshot)
+        }
+        _ => context.recover_quarantine(),
+    };
+    match result {
         Ok(report) => {
             let exit = if report.unresolved.is_empty() && report.orphans.is_empty() {
                 ExitCode::SUCCESS

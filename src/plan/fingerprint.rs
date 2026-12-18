@@ -18,9 +18,13 @@
 //! can rewrite metadata can also forge a matching digest; the threat model is
 //! accidental modification and ordinary concurrent activity.
 //!
-//! Candidate trees with symlinks, special files, mount crossings, depth
-//! truncation or unreadable entries are **rejected**: their contents cannot be
-//! verified completely.
+//! Symlinks are recorded (never followed) and do not block verification when
+//! they either point inside the candidate or are absolute: both keep their
+//! meaning when the tree is moved. A *relative* symlink that climbs out of
+//! the tree changes meaning after a move and is rejected, as are mount
+//! crossings, depth truncation and unreadable entries. Sockets, FIFOs and
+//! device nodes are never opened; they are recorded by identity and move
+//! with the directory.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -131,11 +135,11 @@ pub fn incomplete_reason(summary: &ScanSummary) -> Option<&'static str> {
         Some("the verification scan was cancelled")
     } else if summary.errors > 0 {
         Some("some entries could not be read; contents cannot be verified")
-    } else if summary.symlinks_skipped > 0 {
-        Some("the tree contains symlinks; contents cannot be verified completely")
-    } else if summary.special_skipped > 0 {
-        Some("the tree contains special files; contents cannot be verified completely")
+    } else if summary.symlinks_escaping > 0 {
+        Some("the tree contains a symlink that points outside it; contents are not self-contained")
     } else if summary.mount_boundaries_skipped > 0 {
+        // Special files (sockets/FIFOs/devices) are fingerprinted by
+        // identity and move with the directory; they do not block.
         Some("the tree crosses a filesystem boundary; contents cannot be verified completely")
     } else if summary.depth_limited > 0 {
         Some("the tree is deeper than the verification limit")
@@ -178,6 +182,8 @@ impl FingerprintAccumulator {
         let kind = match kind {
             EntryKind::File => 1_u64,
             EntryKind::Directory => 2_u64,
+            EntryKind::Symlink => 3_u64,
+            EntryKind::Special => 4_u64,
         };
         for value in [
             kind,
@@ -331,20 +337,58 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlinks_make_evidence_incomplete() {
+    fn internal_symlinks_are_fingerprinted_not_rejected() {
+        // npm's node_modules/.bin entries are relative symlinks inside the
+        // tree; they move with it and must not make it unplannable.
         let dir = tempfile::tempdir().expect("temp dir");
         write(&dir.path().join("real/file"), b"x");
-        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link"))
-            .expect("symlink");
+        std::os::unix::fs::symlink("../real/file", dir.path().join("bin/tool")).err();
+        std::fs::create_dir_all(dir.path().join("bin")).expect("bin");
+        std::os::unix::fs::symlink("../real/file", dir.path().join("bin/tool")).expect("symlink");
+        let measured = measure_directory(
+            platform::current().as_ref(),
+            dir.path(),
+            &NoopSink,
+            &CancellationToken::new(),
+        )
+        .expect("internal symlinks are self-contained");
+        assert_eq!(measured.fingerprint.entries, 4);
+        assert_eq!(measured.fingerprint.bytes, 1, "link target size not added");
+        // Re-pointing the link changes its metadata and the fingerprint.
+        std::fs::remove_file(dir.path().join("bin/tool")).expect("rm");
+        std::os::unix::fs::symlink("../real/other", dir.path().join("bin/tool")).expect("relink");
+        let changed = measure(dir.path());
+        assert_ne!(measured.fingerprint, changed);
+    }
 
+    #[cfg(unix)]
+    #[test]
+    fn absolute_symlinks_are_allowed_but_relative_escapes_are_not() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        write(&dir.path().join("real/file"), b"x");
+        std::os::unix::fs::symlink("/usr/bin/env", dir.path().join("absolute")).expect("symlink");
+        let measured = measure_directory(
+            platform::current().as_ref(),
+            dir.path(),
+            &NoopSink,
+            &CancellationToken::new(),
+        )
+        .expect("absolute links keep their meaning when moved");
+        assert_eq!(measured.fingerprint.entries, 3);
+
+        std::os::unix::fs::symlink("../../outside", dir.path().join("real/escape"))
+            .expect("symlink");
         let error = measure_directory(
             platform::current().as_ref(),
             dir.path(),
             &NoopSink,
             &CancellationToken::new(),
         )
-        .expect_err("symlinks cannot be verified");
-        assert!(error.contains("symlink"), "{error}");
+        .expect_err("relative escape cannot be verified");
+        assert!(
+            error.contains("outside") || error.contains("self-contained"),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]
@@ -384,6 +428,11 @@ mod tests {
 
         let mut summary = ScanSummary::empty(&request);
         summary.symlinks_skipped = 1;
+        assert!(
+            incomplete_reason(&summary).is_none(),
+            "contained symlinks are accepted"
+        );
+        summary.symlinks_escaping = 1;
         assert!(incomplete_reason(&summary).is_some());
 
         let mut summary = ScanSummary::empty(&request);

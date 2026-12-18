@@ -2,4 +2,4 @@
 # Keeps product and platform names out of the `doc_markdown` backtick lint
 # without weakening the lint itself.
 
-doc-valid-idents = ["CleanForge", "SQLite", "WiX", ".."]
+doc-valid-idents = ["CleanForge", "OpenCode", "OpenRouter", "SQLite", "WiX", ".."]
